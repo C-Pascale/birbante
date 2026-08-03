@@ -1,0 +1,179 @@
+# 21.05.24
+
+import os
+import re
+import logging
+from typing import Tuple
+
+from rich.console import Console
+from rich.prompt import Prompt
+
+from VibraVid.utils import config_manager, start_message
+from VibraVid.utils.http_client import create_client, get_headers, get_userAgent
+from VibraVid.services._base import site_constants, Entries, movie_folder, series_folder
+from VibraVid.services._base.tv_display_manager import map_movie_path, map_episode_path
+from VibraVid.services._base.tv_download_manager import process_season_selection, process_episode_download
+
+from VibraVid.core.downloader import DASH_Downloader, HLS_Downloader
+
+from VibraVid.player.mediapolisvod import VideoSource
+
+from .client import generate_license_url
+from .scrapper import GetSerieInfo
+
+
+console = Console()
+msg = Prompt()
+logger = logging.getLogger(__name__)
+extension_output = config_manager.config.get("PROCESS", "extension")
+
+
+def fix_manifest_url(manifest_url: str) -> str:
+    """
+    Fixes RaiPlay manifest URLs to include all available quality levels.
+    
+    Args:
+        manifest_url (str): Original manifest URL from RaiPlay
+    """
+    STANDARD_QUALITIES = "1200,1800,2400,3600,5000"
+    pattern = r'(_,[\d,]+)(/playlist\.m3u8)'
+    
+    # Check if URL contains quality specification
+    match = re.search(pattern, manifest_url)
+    
+    if match:
+        fixed_url = re.sub(pattern, f'_,{STANDARD_QUALITIES}\\2', manifest_url)
+        return fixed_url
+    
+    return manifest_url
+
+def _extract_film_content_id(first_item_url: str) -> str:
+    """Extract the relinker content id (used for the Widevine license) from a film ContentItem JSON."""
+    with create_client(headers=get_headers()) as client:
+        response = client.get(first_item_url)
+    response.raise_for_status()
+
+    content_url = (response.json().get("video", {}) or {}).get("content_url", "") or ""
+    return content_url.split("=")[1] if "=" in content_url else ""
+
+
+def download_film(select_title: Entries) -> Tuple[str, bool]:
+    """
+    Downloads a film using the provided Entries information.
+    """
+    start_message()
+    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} → [cyan]{select_title.name} \n")
+
+    # Resolve the film's video ContentItem and extract the master playlist
+    with create_client(headers=get_headers()) as client:
+        response = client.get(select_title.url + ".json")
+    first_item_path = "https://www.raiplay.it" + response.json().get("first_item_path")
+    master_playlist = VideoSource.extract_m3u8_url(first_item_path)
+
+    # Define the filename and path for the downloaded film
+    path_components, filename = map_movie_path(select_title.name, select_title.year)
+    movie_path = movie_folder(*path_components)
+    movie_name = f"{filename}.{extension_output}"
+
+    # HLS
+    if ".mpd" not in master_playlist:
+        return HLS_Downloader(
+            m3u8_url=fix_manifest_url(master_playlist),
+            license_url=generate_license_url(select_title.mpd_id),
+            output_path=os.path.join(movie_path, movie_name)
+        ).start()
+
+    # MPD
+    else:
+        mpd_id = _extract_film_content_id(first_item_path)
+        full_license_url = generate_license_url(mpd_id)
+        license_headers = {
+            'nv-authorizations': full_license_url.split("?")[1].split("=")[1],
+            'user-agent': get_userAgent(),
+        }
+
+        return DASH_Downloader(
+            mpd_url=master_playlist,
+            license_url=full_license_url.split("?")[0],
+            license_headers=license_headers,
+            output_path=os.path.join(movie_path, movie_name),
+        ).start()
+    
+
+def download_episode(obj_episode, index_season_selected, index_episode_selected, scrape_serie):
+    """
+    Downloads a specific episode from the specified season.
+    """
+    start_message()
+    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} → [cyan]{scrape_serie.series_name} [white]\\ [magenta]{obj_episode.name} ([cyan]S{index_season_selected}E{index_episode_selected}) \n")
+
+    # Define filename and path
+    path_components, filename = map_episode_path(scrape_serie.series_name, getattr(scrape_serie, 'year', None), index_season_selected, index_episode_selected, obj_episode.name)
+    episode_path = series_folder(*path_components)
+    episode_name = f"{filename}.{extension_output}"
+
+    # Get streaming URL
+    master_playlist = VideoSource.extract_m3u8_url(obj_episode.url)
+
+    if not master_playlist:
+        logger.error(f"Error: Could not extract streaming URL for {obj_episode.name}")
+        return False
+
+    # HLS
+    if ".mpd" not in master_playlist:
+        return HLS_Downloader(
+            m3u8_url=fix_manifest_url(master_playlist),
+            output_path=os.path.join(episode_path, episode_name)
+        ).start()
+
+    # MPD
+    else:
+        full_license_url = generate_license_url(obj_episode.mpd_id)
+        license_headers = {
+            'nv-authorizations': full_license_url.split("?")[1].split("=")[1],
+            'user-agent': get_userAgent(),
+        }
+
+        return DASH_Downloader(
+            mpd_url=master_playlist,
+            license_url=full_license_url.split("?")[0],
+            license_headers=license_headers,
+            output_path=os.path.join(episode_path, episode_name),
+        ).start()
+
+def download_series(select_season: Entries, season_selection: str = None, episode_selection: str = None, scrape_serie = None) -> None:
+    """
+    Handle downloading a complete series.
+
+    Parameters:
+        - select_season (Entries): Series metadata from search
+        - season_selection (str, optional): Pre-defined season selection that bypasses manual input
+        - episode_selection (str, optional): Pre-defined episode selection that bypasses manual input
+        - scrape_serie (Any, optional): Pre-instantiated scraper instance
+    """
+    start_message()
+    if scrape_serie is None:
+        scrape_serie = GetSerieInfo(select_season.path_id)
+        scrape_serie.collect_info_title()
+    seasons_count = len(scrape_serie.seasons_manager)
+
+    def download_episode_callback(season_number: int, download_all: bool, episode_selection: str = None):
+        """Callback to handle episode downloads for a specific season"""
+        def download_video_callback(obj_episode, season_idx, episode_idx):
+            return download_episode(obj_episode, season_idx, episode_idx, scrape_serie)
+        
+        process_episode_download(
+            index_season_selected=season_number,
+            scrape_serie=scrape_serie,
+            download_video_callback=download_video_callback,
+            download_all=download_all,
+            episode_selection=episode_selection
+        )
+
+    process_season_selection(
+        scrape_serie=scrape_serie,
+        seasons_count=seasons_count,
+        season_selection=season_selection,
+        episode_selection=episode_selection,
+        download_episode_callback=download_episode_callback
+    )

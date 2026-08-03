@@ -1,0 +1,113 @@
+services:
+  vibravid:
+    image: ghcr.io/astraelabs/vibravid:${VIBRAVID_TAG:-latest}
+    build:
+      context: .
+      dockerfile: dockerfile
+    container_name: ${VIBRAVID_CONTAINER_NAME:-vibravid}
+
+    ### Networking
+    ports:
+      - "${VIBRAVID_PORT:-8000}:8000"
+    # Uncomment for custom DNS (e.g., Cloudflare DNS)
+    # dns:
+    #   - 1.1.1.1
+    #   - 8.8.8.8
+    networks:
+      - vibravid_network
+
+    ### Volumes - Persistent Data
+    volumes:
+      # SQLite DB + any future per-install state (isolated dir, does NOT overlay app code).
+      # Override with a host path via VIBRAVID_DB_DIR in .env (e.g. /volume1/docker/vibravid/db).
+      - ${VIBRAVID_DB_DIR:-vibravid_db}:/app/data
+      # Downloads. Override with a host path via VIBRAVID_VIDEO_DIR to store files on bulk storage
+      # (e.g. /volume2/Movies on a NAS). Named volume used when variable is not set.
+      - ${VIBRAVID_VIDEO_DIR:-vibravid_videos}:/app/Video
+      # Logs persistence
+      - ${VIBRAVID_LOGS_DIR:-vibravid_logs}:/app/logs
+      # Configuration persistence
+      - ${VIBRAVID_CONFIG_DIR:-vibravid_config}:/app/Conf
+      # Docker socket — enables the in-app "Update now" button to pull the new
+      # image and recreate the container by driving the host Docker daemon.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # NOTE: /app/VibraVid/services is INTENTIONALLY NOT a named volume.
+      # If it were, the volume would freeze the services directory to the
+      # snapshot captured the first time the container started, and any
+      # bugfix to a service's code in a later image rebuild would be hidden
+      # behind the stale volume content. Tradeoff: plugins uploaded via
+      # the web UI live only inside the container's writable layer and are
+      # lost on container recreation (down/up --build). Re-upload after
+      # rebuilds, or bake the plugin into your fork of the repo.
+
+    ### Environment Variables
+    environment:
+      DJANGO_DEBUG: "false"
+      DJANGO_DB_DIR: "/app/data"
+      DJANGO_SECRET_KEY: "change-me-to-a-secure-key"
+      PYTHONUNBUFFERED: "1"
+      PYTHONPATH: "/app:${PYTHONPATH}"
+
+      # User / group ID for file ownership on host-mounted volumes.
+      # Set these to match the uid/gid that owns your NAS share so that
+      # downloaded files are writable by your normal user. Run `id <user>`
+      # on the NAS host to find the correct values.
+      # PUID: "1000"
+      # PGID: "1000"
+
+      # Host Configuration
+      ALLOWED_HOSTS: "localhost,127.0.0.1"
+      CSRF_TRUSTED_ORIGINS: "http://localhost:8000,http://127.0.0.1:8000"
+      
+      # Uncomment for private network deployment (behind reverse proxy)
+      # USE_X_FORWARDED_HOST: "true"
+      # SECURE_PROXY_SSL_HEADER_ENABLED: "true"
+      # CSRF_COOKIE_SECURE: "true"
+      # SESSION_COOKIE_SECURE: "true"
+
+      # Optional: Watchlist Auto-Download Interval (seconds)
+      # WATCHLIST_AUTO_INTERVAL_SECONDS: "14400"
+
+      # ── ARR Integration (Sonarr / Radarr / Overseerr) ──
+      # USE_ARR_SERVICES: "false"
+      # ENABLE_ARR_POLLING: "true"
+      # ENABLE_SEERR_WEBHOOK: "false"
+      # ARR_POLLING_INTERVAL: "300"
+      # ARR_FULL_RESYNC_INTERVAL: "21600"
+      # SONARR_URL: "http://sonarr:8989"
+      # SONARR_API_KEY: ""
+      # RADARR_URL: "http://radarr:7878"
+      # RADARR_API_KEY: ""
+      # SEERR_WEBHOOK_SECRET: ""
+
+    ### Restart Policy
+    restart: unless-stopped
+
+    ### Resource Limits (optional)
+    # deploy:
+    #   resources:
+    #     limits:
+    #       cpus: '2'
+    #       memory: 2G
+    #     reservations:
+    #       cpus: '1'
+    #       memory: 1G
+
+### Persistent Named Volumes
+# These are only created when the corresponding VIBRAVID_*_DIR variable is NOT set to a host
+# path. If you override a variable with a host path (e.g. VIBRAVID_VIDEO_DIR=/mnt/nas/movies),
+# Docker uses a bind mount and the named volume below is NOT created.
+volumes:
+  vibravid_db:
+    driver: local
+  vibravid_videos:
+    driver: local
+  vibravid_logs:
+    driver: local
+  vibravid_config:
+    driver: local
+
+### Internal Network
+networks:
+  vibravid_network:
+    driver: bridge
