@@ -3,15 +3,15 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 def search_and_return_json(query, site="streamingcommunity"):
     results_list = []
     try:
-        from VibraVid.services._base import site_constants
-        SiteConstantClass = type(site_constants)
-        SiteConstantClass.SITE_NAME = property(lambda self: site)
-        module = importlib.import_module(f"VibraVid.services.{site}")
-        title_search = module.title_search
-        entries_manager = module.entries_manager
-        if hasattr(entries_manager, 'clear'): entries_manager.clear()
         with open(os.devnull, 'w') as devnull:
             with contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
+                from VibraVid.services._base import site_constants
+                SiteConstantClass = type(site_constants)
+                SiteConstantClass.SITE_NAME = property(lambda self: site)
+                module = importlib.import_module(f"VibraVid.services.{site}")
+                title_search = module.title_search
+                entries_manager = module.entries_manager
+                if hasattr(entries_manager, 'clear'): entries_manager.clear()
                 title_search(query)
         try:
             base_url = str(site_constants.FULL_URL).rstrip('/')

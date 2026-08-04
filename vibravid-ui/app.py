@@ -989,7 +989,11 @@ def search_api():
             ["python3", "/app/search_json.py", request.form['query']],
             env=env, capture_output=True, text=True
         )
-        return jsonify(json.loads(result.stdout))
+        # The script's real output is always the last printed line (a JSON blob).
+        # Any earlier stray lines (import-time warnings, fallback logs, etc.) are
+        # ignored instead of breaking json.loads() on the whole stdout.
+        lines = [l for l in result.stdout.strip().splitlines() if l.strip()]
+        return jsonify(json.loads(lines[-1]) if lines else [{"error": "Nessun output dallo script"}])
     except Exception as e:
         return jsonify([{"error": str(e)}])
 
@@ -1002,7 +1006,9 @@ def tv_info_api():
             ["python3", "/app/get_episodes.py", request.form['media_id'], request.form['slug']],
             env=env, capture_output=True, text=True
         )
-        return jsonify(json.loads(result.stdout))
+        # See /api/search: only the last stdout line is the actual JSON payload.
+        lines = [l for l in result.stdout.strip().splitlines() if l.strip()]
+        return jsonify(json.loads(lines[-1]) if lines else [{"error": "Nessun output dallo script"}])
     except Exception as e:
         return jsonify([{"error": str(e)}])
 
