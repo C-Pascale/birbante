@@ -1,5 +1,6 @@
 from flask import Flask, render_template_string, request, jsonify, Response
 import subprocess, os, json, requests, re, threading, time, uuid
+from urllib.parse import urlparse, urlunparse
 
 app = Flask(__name__)
 DOMAINS_FILE = "/app/Conf/domains.json"
@@ -1158,11 +1159,22 @@ def update_domain():
         if key not in domains or not isinstance(domains[key], dict):
             return jsonify({"success": False, "error": "Sito non trovato nel file JSON"}), 404
 
-        vecchio_tld = domains[key].get("domain", "")
         vecchio_url = domains[key].get("full_url", "")
         domains[key]["domain"] = nuovo_tld
-        if vecchio_url and vecchio_tld:
-            domains[key]["full_url"] = vecchio_url.replace(f".{vecchio_tld}/", f".{nuovo_tld}/")
+        if vecchio_url:
+            # Ricava il vecchio TLD direttamente dall'URL corrente (non da un campo
+            # "domain" separato, che spesso manca in domains.json e faceva fallire
+            # silenziosamente questo replace, lasciando full_url invariato).
+            parsed = urlparse(vecchio_url)
+            host_parts = (parsed.hostname or "").split(".")
+            if host_parts:
+                host_parts[-1] = nuovo_tld
+                new_host = ".".join(host_parts)
+                new_netloc = f"{new_host}:{parsed.port}" if parsed.port else new_host
+                new_path = parsed.path if parsed.path else "/"
+                domains[key]["full_url"] = urlunparse(parsed._replace(netloc=new_netloc, path=new_path))
+                if not domains[key]["full_url"].endswith("/"):
+                    domains[key]["full_url"] += "/"
 
         with open(DOMAINS_FILE, 'w') as f:
             json.dump(domains, f, indent=4)

@@ -5,6 +5,24 @@ def fetch_tv_info(media_id, slug, site="streamingcommunity"):
         from VibraVid.services._base import site_constants
         SiteConstantClass = type(site_constants)
         SiteConstantClass.SITE_NAME = property(lambda self: site)
+
+        if site == "mediasetinfinity":
+            from VibraVid.services.mediasetinfinity.scrapper import GetSerieInfo
+            show_url = str(media_id)
+            if not show_url.startswith("http"):
+                show_url = f"https://mediasetinfinity.mediaset.it{show_url}"
+            with open(os.devnull, 'w') as devnull:
+                with contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
+                    scraper = GetSerieInfo(show_url)
+                    scraper.collect_season()
+                    data = []
+                    for season in scraper.seasons_manager.seasons:
+                        episodes = scraper.getEpisodeSeasons(season.number)
+                        data.append({"season": season.number, "episodes_count": len(episodes)})
+                    scraper.close()
+            print(json.dumps(data))
+            return
+
         with open(os.devnull, 'w') as devnull:
             with contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
                 module = importlib.import_module(f"VibraVid.services.{site}")
@@ -43,26 +61,6 @@ def fetch_tv_info(media_id, slug, site="streamingcommunity"):
                 episodes = s_res.json().get('props', {}).get('loadedSeason', {}).get('episodes', [])
                 results.append({"season": s_num, "episodes_count": len(episodes)})
             print(json.dumps(results))
-        elif site == "mediasetinfinity":
-            # Mediaset Infinity uses a completely different scraper API:
-            # GetSerieInfo(url) takes the full show URL (not a numeric media_id + base_url),
-            # and exposes collect_season() / getEpisodeSeasons(number) instead of
-            # collect_info_title() + seasons_manager.seasons used by the generic branch below.
-            from VibraVid.services.mediasetinfinity.scrapper import GetSerieInfo
-            # media_id is the full Mediaset show URL, passed through as-is by the web UI.
-            show_url = str(media_id)
-            if not show_url.startswith("http"):
-                show_url = f"https://mediasetinfinity.mediaset.it{show_url}"
-            with open(os.devnull, 'w') as devnull:
-                with contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
-                    scraper = GetSerieInfo(show_url)
-                    scraper.collect_season()
-                    data = []
-                    for season in scraper.seasons_manager.seasons:
-                        episodes = scraper.getEpisodeSeasons(season.number)
-                        data.append({"season": season.number, "episodes_count": len(episodes)})
-                    scraper.close()
-            print(json.dumps(data))
         else:
             scrapper_module = importlib.import_module(f"VibraVid.services.{site}.scrapper")
             ScraperClass = None
