@@ -666,6 +666,7 @@ function generateGrid(data) {
   data.forEach(sd => {
     const s = sd.season;
     const eCount = sd.episodes_count;
+    const epNames = Array.isArray(sd.episodes) ? sd.episodes : [];
     seasonsDataMap[s] = eCount;
     const accBtn = document.createElement('div');
     accBtn.className = 'accordion';
@@ -680,7 +681,35 @@ function generateGrid(data) {
       box.className = `ep-box ep-box-s${s}`;
       box.innerText = e;
       box.dataset.val = e;
-      box.onclick = function() { this.classList.toggle('selected'); };
+      const epTitle = epNames[e - 1] || '';
+      if (epTitle) {
+        box.title = epTitle; // tooltip nativo al passaggio del mouse (desktop)
+        box.dataset.title = epTitle;
+      }
+      box.onclick = function() {
+        if (epLongPressFired) { epLongPressFired = false; return; }
+        this.classList.toggle('selected');
+      };
+      // Su touch/mobile il tooltip nativo "title" non compare al tap: gestiamo
+      // manualmente la pressione prolungata per mostrare il titolo dell'episodio.
+      box.addEventListener('touchstart', function(ev) {
+        epLongPressFired = false;
+        const touch = ev.touches[0];
+        clearTimeout(epLongPressTimer);
+        epLongPressTimer = setTimeout(() => {
+          epLongPressFired = true;
+          showEpisodeTooltip(box, touch.clientX, touch.clientY);
+          if (navigator.vibrate) navigator.vibrate(15);
+        }, 450);
+      }, { passive: true });
+      box.addEventListener('touchend', function() {
+        clearTimeout(epLongPressTimer);
+        hideEpisodeTooltip();
+      });
+      box.addEventListener('touchmove', function() {
+        clearTimeout(epLongPressTimer);
+        hideEpisodeTooltip();
+      });
       grid.appendChild(box);
     }
     panel.appendChild(grid);
@@ -693,6 +722,30 @@ function generateGrid(data) {
     container.appendChild(panel);
   });
   document.getElementById('btn-start-tv').style.display = 'block';
+}
+
+// ---- TOOLTIP TITOLO EPISODIO (long-press touch) ----
+let epLongPressTimer = null;
+let epLongPressFired = false;
+function showEpisodeTooltip(box, x, y) {
+  const text = box.dataset.title;
+  if (!text) return;
+  let tip = document.getElementById('ep-tooltip');
+  if (!tip) {
+    tip = document.createElement('div');
+    tip.id = 'ep-tooltip';
+    tip.style.cssText = 'position:fixed;z-index:9999;background:#1a1a2e;color:#fff;padding:6px 10px;border-radius:6px;font-size:0.85em;max-width:220px;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.35);';
+    document.body.appendChild(tip);
+  }
+  tip.innerText = text;
+  tip.style.display = 'block';
+  const left = Math.min(Math.max(8, x - 100), window.innerWidth - 228);
+  tip.style.left = left + 'px';
+  tip.style.top = Math.max(8, y - 44) + 'px';
+}
+function hideEpisodeTooltip() {
+  const tip = document.getElementById('ep-tooltip');
+  if (tip) tip.style.display = 'none';
 }
 
 function toggleAllGrid(s, sel) {

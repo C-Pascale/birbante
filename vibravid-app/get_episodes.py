@@ -1,5 +1,23 @@
 import sys, json, os, contextlib, importlib
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
+def _episode_names(episodes):
+    """Best-effort extraction of episode display names/titles, in episode-number order.
+    Works with Episode objects (attribute access) or plain dicts (key access)."""
+    def _get(ep, key, default=None):
+        if isinstance(ep, dict):
+            return ep.get(key, default)
+        return getattr(ep, key, default)
+    try:
+        episodes = sorted(episodes, key=lambda ep: _get(ep, 'number', 0) or 0)
+    except Exception:
+        pass
+    names = []
+    for ep in episodes:
+        name = _get(ep, 'name') or _get(ep, 'title')
+        names.append(str(name) if name else "")
+    return names
+
 def fetch_tv_info(media_id, slug, site="streamingcommunity"):
     try:
         # Everything that can print to stdout — including module imports, which can
@@ -25,7 +43,7 @@ def fetch_tv_info(media_id, slug, site="streamingcommunity"):
                     data = []
                     for season in scraper.seasons_manager.seasons:
                         episodes = scraper.getEpisodeSeasons(season.number)
-                        data.append({"season": season.number, "episodes_count": len(episodes)})
+                        data.append({"season": season.number, "episodes_count": len(episodes), "episodes": _episode_names(episodes)})
                     scraper.close()
             print(json.dumps(data))
             return
@@ -66,7 +84,7 @@ def fetch_tv_info(media_id, slug, site="streamingcommunity"):
                     s_res = client.get(season_url, headers=headers)
                 s_res.raise_for_status()
                 episodes = s_res.json().get('props', {}).get('loadedSeason', {}).get('episodes', [])
-                results.append({"season": s_num, "episodes_count": len(episodes)})
+                results.append({"season": s_num, "episodes_count": len(episodes), "episodes": _episode_names(episodes)})
             print(json.dumps(results))
         else:
             with open(os.devnull, 'w') as devnull:
@@ -87,7 +105,7 @@ def fetch_tv_info(media_id, slug, site="streamingcommunity"):
                     if hasattr(scraper, 'seasons_manager'):
                         for season in scraper.seasons_manager.seasons:
                             episodes = scraper.getEpisodeSeasons(season.number)
-                            data.append({"season": season.number, "episodes_count": len(episodes)})
+                            data.append({"season": season.number, "episodes_count": len(episodes), "episodes": _episode_names(episodes)})
                     else:
                         data.append({"season": 1, "episodes_count": 24})
             print(json.dumps(data))
