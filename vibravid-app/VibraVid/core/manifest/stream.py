@@ -3,18 +3,54 @@
 import base64
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
 
-from VibraVid.core.drm.system import _DRMSystems, DRMType
+from VibraVid.core.drm.system import DRMType, _DRMSystems
+
+
+def track_label(s) -> str:
+    """Build a short human-readable label for a stream/track (DRM reporting, decrypt-failure logs)."""
+    stype = getattr(s, "type", "") or ""
+
+    if stype == "video":
+        h = getattr(s, "height", 0) or 0
+        if not h:
+            res = getattr(s, "resolution", "") or ""
+            parts = res.lower().replace("p", "").split("x")
+            try:
+                h = int(parts[-1])
+            except (ValueError, IndexError):
+                h = 0
+        return f"video {h}p" if h else "video"
+
+    if stype == "audio":
+        lang = (getattr(s, "language", "") or "").strip()
+        if lang and lang.lower() not in ("und", "n/a", ""):
+            return f"audio {lang.upper()}"
+        return "audio"
+
+    return stype or "stream"
 
 
 logger = logging.getLogger(__name__)
+
+
+def format_duration(seconds: float) -> str:
+    """Compact human-readable duration, e.g. '1h02m', '3m20s', '45s'."""
+    total = int(round(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h{m:02d}m"
+    if m:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
 
 
 class DRMInfo:
     WIDEVINE_SYSTEM_ID = _DRMSystems.to_system_id(_DRMSystems.WIDEVINE)
     PLAYREADY_SYSTEM_ID = _DRMSystems.to_system_id(_DRMSystems.PLAYREADY)
     FAIRPLAY_SYSTEM_ID = _DRMSystems.to_system_id(_DRMSystems.FAIRPLAY)
+    CLEARKEY_SYSTEM_ID = _DRMSystems.to_system_id(_DRMSystems.CLEARKEY)
 
     def __init__(self):
         self.pssh = None
@@ -23,25 +59,36 @@ class DRMInfo:
         self.system_id = None
         self.drm_type = None
         self.default_kid = None
-        self.default_kids: List[str] = []
+        self.default_kids: list[str] = []
         self.method = None
-        self._pssh_by_type: Dict[str, str] = {}
-        self._all_pssh_by_type: Dict[str, List[str]] = {}
-        self._drm_types: List[str] = []
+        self._pssh_by_type: dict[str, str] = {}
+        self._all_pssh_by_type: dict[str, list[str]] = {}
+        self._drm_types: list[str] = []
+        self._key_uri_by_type: dict[str, str] = {}
+        self._key_uri_by_pssh: dict[str, str] = {}
+        self.display_type: str | None = None
 
     def _record_pssh(self, drm_type: str, pssh_base64: str) -> None:
         bucket = self._all_pssh_by_type.setdefault(drm_type, [])
         if pssh_base64 not in bucket:
             bucket.append(pssh_base64)
 
-    def set_pssh(self, pssh_base64: str, drm_type_hint: str = None) -> None:
-        detected: Optional[str] = None
+    def _record_key_uri(self, drm_type: str, pssh_base64: str, key_uri: str | None) -> None:
+        if not key_uri:
+            return
+        self._key_uri_by_type[drm_type] = key_uri
+        self._key_uri_by_pssh[pssh_base64] = key_uri
+
+    def set_pssh(self, pssh_base64: str, drm_type_hint: str = None, key_uri: str = None) -> None:
+        """Register a PSSH (or FairPlay SKD URI) for a DRM system."""
+        detected: str | None = None
 
         # FairPlay SKD URI is not a base64 PSSH box; keep it as opaque value.
         if isinstance(pssh_base64, str) and pssh_base64.lower().startswith("skd:"):
             detected = (drm_type_hint or DRMType.FAIRPLAY).upper()
             self._pssh_by_type[detected] = pssh_base64
             self._record_pssh(detected, pssh_base64)
+            self._record_key_uri(detected, pssh_base64, key_uri or pssh_base64)
             if detected not in self._drm_types:
                 self._drm_types.append(detected)
             self.pssh = pssh_base64
@@ -49,12 +96,14 @@ class DRMInfo:
             return
 
         try:
-            from pywidevine.pssh import PSSH as WV_PSSH
             from uuid import UUID as _UUID
+
+            from pywidevine.pssh import PSSH as WV_PSSH
 
             _WV_UUID = _UUID(hex=_DRMSystems.WIDEVINE)
             _PR_UUID = _UUID(hex=_DRMSystems.PLAYREADY)
             _FP_UUID = _UUID(hex=_DRMSystems.FAIRPLAY)
+            _CK_UUID = _UUID(hex=_DRMSystems.CLEARKEY)
 
             wv_obj = WV_PSSH(pssh_base64)
             sid = wv_obj.system_id
@@ -66,17 +115,22 @@ class DRMInfo:
                 detected = DRMType.PLAYREADY
             elif sid == _FP_UUID:
                 detected = DRMType.FAIRPLAY
+            elif sid == _CK_UUID:
+                detected = DRMType.CLEARKEY
             else:
                 detected = DRMType.UNKNOWN
-                
+
         except ImportError:
             pass
         except Exception as exc:
             logger.error(f"DRMInfo.set_pssh [pywidevine] error: {exc}")
 
-        if (not detected or detected == DRMType.UNKNOWN) and ((drm_type_hint or "").upper() == DRMType.PLAYREADY or (self.drm_type or "") == DRMType.PLAYREADY):
+        if (not detected or detected == DRMType.UNKNOWN) and (
+            (drm_type_hint or "").upper() == DRMType.PLAYREADY or (self.drm_type or "") == DRMType.PLAYREADY
+        ):
             try:
                 from pyplayready.system.pssh import PSSH as PR_PSSH
+
                 PR_PSSH(pssh_base64)
                 detected = DRMType.PLAYREADY
             except ImportError:
@@ -89,11 +143,15 @@ class DRMInfo:
                 data = base64.b64decode(pssh_base64)
                 if len(data) >= 28 and data[4:8] == b"pssh":
                     sid_bytes = data[12:28]
-                    sid_str = "-".join([
-                        sid_bytes[0:4].hex(), sid_bytes[4:6].hex(),
-                        sid_bytes[6:8].hex(), sid_bytes[8:10].hex(),
-                        sid_bytes[10:16].hex(),
-                    ])
+                    sid_str = "-".join(
+                        [
+                            sid_bytes[0:4].hex(),
+                            sid_bytes[4:6].hex(),
+                            sid_bytes[6:8].hex(),
+                            sid_bytes[8:10].hex(),
+                            sid_bytes[10:16].hex(),
+                        ]
+                    )
 
                     self.system_id = sid_str
                     sid_lo = sid_str.lower()
@@ -103,6 +161,8 @@ class DRMInfo:
                         detected = DRMType.PLAYREADY
                     elif sid_lo == self.FAIRPLAY_SYSTEM_ID:
                         detected = DRMType.FAIRPLAY
+                    elif sid_lo == self.CLEARKEY_SYSTEM_ID:
+                        detected = DRMType.CLEARKEY
                     else:
                         detected = DRMType.UNKNOWN
 
@@ -119,24 +179,78 @@ class DRMInfo:
 
         self._pssh_by_type[detected] = pssh_base64
         self._record_pssh(detected, pssh_base64)
+        self._record_key_uri(detected, pssh_base64, key_uri)
         if detected not in self._drm_types:
             self._drm_types.append(detected)
 
-        for pref in (DRMType.WIDEVINE, DRMType.PLAYREADY, DRMType.FAIRPLAY, DRMType.UNKNOWN):
+        for pref in (DRMType.WIDEVINE, DRMType.PLAYREADY, DRMType.FAIRPLAY, DRMType.CLEARKEY, DRMType.UNKNOWN):
             if pref in self._pssh_by_type:
                 self.pssh = self._pssh_by_type[pref]
                 self.drm_type = pref
                 break
 
-    def get_pssh_for(self, drm_type: str) -> Optional[str]:
+    def get_pssh_for(self, drm_type: str) -> str | None:
+        """Return the PSSH (or FairPlay SKD URI) for *drm_type*, or None if not present."""
         return self._pssh_by_type.get(drm_type.upper())
 
-    def get_all_pssh_for(self, drm_type: str) -> List[str]:
+    def get_all_pssh_for(self, drm_type: str) -> list[str]:
         """All distinct PSSH variants for *drm_type*, in document order (may be empty)."""
         return list(self._all_pssh_by_type.get(drm_type.upper(), []))
 
-    def get_all_drm_types(self) -> List[str]:
+    def get_all_drm_types(self) -> list[str]:
+        """All DRM types seen in this manifest, in document order (may be empty)."""
         return list(self._drm_types)
+
+    def get_key_uri(self, drm_type: str = None, pssh: str = None) -> str | None:
+        """The verbatim ``#EXT-X-KEY`` URI a PSSH was decoded from, query string intact."""
+        if pssh and pssh in self._key_uri_by_pssh:
+            return self._key_uri_by_pssh[pssh]
+        return self._key_uri_by_type.get((drm_type or self.drm_type or "").upper())
+
+    def to_dict(self) -> dict:
+        """Return a dict of all DRM info, including every KID and PSSH variant."""
+        result: dict = {"widevine": [], "playready": [], "fairplay": []}
+        kids = self.get_all_kids() or [self.kid]
+
+        pssh_wv = self.get_pssh_for(DRMType.WIDEVINE)
+        if pssh_wv:
+            for kid in kids:
+                result["widevine"].append(
+                    {
+                        "pssh": pssh_wv,
+                        "type": "Widevine",
+                        "kid": kid,
+                        "key_uri": self.get_key_uri(DRMType.WIDEVINE, pssh_wv),
+                    }
+                )
+        pssh_pr = self.get_pssh_for(DRMType.PLAYREADY)
+        if pssh_pr:
+            for kid in kids:
+                result["playready"].append(
+                    {
+                        "pssh": pssh_pr,
+                        "type": "PlayReady",
+                        "kid": kid,
+                        "key_uri": self.get_key_uri(DRMType.PLAYREADY, pssh_pr),
+                    }
+                )
+        pssh_fp = self.get_pssh_for(DRMType.FAIRPLAY)
+        if pssh_fp:
+            for kid in kids:
+                result["fairplay"].append(
+                    {
+                        "uri": pssh_fp,
+                        "type": "FairPlay",
+                        "kid": kid,
+                        "key_uri": self.get_key_uri(DRMType.FAIRPLAY, pssh_fp),
+                    }
+                )
+        return result
+
+    def add_advertised_type(self, drm_type: str) -> None:
+        """Register a DRM system merely *advertised* by the manifest (e.g. HLS ``ALLOWED-CPC``) without an associated PSSH/KID."""
+        if drm_type and drm_type not in self._drm_types:
+            self._drm_types.append(drm_type)
 
     def set_kid(self, kid_hex: str) -> None:
         kid = (kid_hex or "").lower().replace("-", "").strip()
@@ -151,7 +265,7 @@ class DRMInfo:
         if not self.default_kid:
             self.default_kid = kid
 
-    def get_all_kids(self) -> List[str]:
+    def get_all_kids(self) -> list[str]:
         kids = list(self.default_kids)
         if not kids:
             for candidate in (self.kid, self.default_kid):
@@ -165,28 +279,22 @@ class DRMInfo:
     def set_method(self, scheme_id_uri: str) -> None:
         if not scheme_id_uri:
             return
-        
+
         s = scheme_id_uri.lower()
         if "cbcs" in s:
             self.method = "cbcs"
         elif "cenc" in s or "mp4protection" in s:
             self.method = "cenc"
         else:
-            self.method = (scheme_id_uri.split(":")[-1] if ":" in scheme_id_uri else scheme_id_uri)
-        
-        detected = None
-        if self.WIDEVINE_SYSTEM_ID in s or "widevine" in s:
-            detected = DRMType.WIDEVINE
-        elif self.PLAYREADY_SYSTEM_ID in s or "playready" in s or "com.microsoft" in s:
-            detected = DRMType.PLAYREADY
-        elif self.FAIRPLAY_SYSTEM_ID in s or "fairplay" in s or "com.apple" in s:
-            detected = DRMType.FAIRPLAY
-        
-        if detected and detected not in self._drm_types:
-            self._drm_types.append(detected)
-        
-        if not self.drm_type and detected:
-            self.drm_type = detected
+            self.method = scheme_id_uri.split(":")[-1] if ":" in scheme_id_uri else scheme_id_uri
+
+        detected = DRMType.from_scheme(scheme_id_uri)
+        if detected and detected != DRMType.UNKNOWN:
+            if detected not in self._drm_types:
+                self._drm_types.append(detected)
+
+            if not self.drm_type:
+                self.drm_type = detected
 
     def is_encrypted(self) -> bool:
         return bool(self.pssh or self.kid or self.default_kid or self.default_kids or self._pssh_by_type)
@@ -194,35 +302,33 @@ class DRMInfo:
     def get_drm_display(self) -> str:
         if self._drm_types:
             return "+".join(self._drm_types)
-        
+
         if self.drm_type:
             return self.drm_type
-        
-        if self.default_kids:
-            first = self.default_kids[0][:8] + "…"
-            if len(self.default_kids) > 1:
-                return f"{first} (+{len(self.default_kids) - 1})"
-            return first
-        
-        if self.default_kid:
-            return self.default_kid[:8] + "…"
-        
+
+        if self.display_type:
+            return self.display_type
+
+        if self.default_kids or self.default_kid:
+            return "UNK"
+
         return "-"
 
-    def get_key_pair(self) -> Optional[str]:
-        kid = self.kid or self.default_kid or (self.default_kids[0] if self.default_kids else None)
-        if kid and self.key:
-            return f"{kid}:{self.key}"
-        return None
+    def get_kid_display(self) -> str:
+        """Return a comma-separated list of all KIDs, or the single KID/default_kid if none."""
+        kids = self.get_all_kids()
+        if kids:
+            return ",".join(kids)
+        
+        kid = self.kid or self.default_kid
+        return f"{kid}" if kid else ""
 
     def __repr__(self) -> str:
         if not self.is_encrypted():
             return "DRMInfo(plain)"
-        
-        kid_source = self.kid or self.default_kid or (self.default_kids[0] if self.default_kids else "")
-        kid = kid_source[:8]
+
         types = "+".join(self._drm_types) if self._drm_types else (self.drm_type or "?")
-        return f"DRMInfo({types}, KID={kid}…)"
+        return f"DRMInfo({types}, KID={self.get_kid_display()})"
 
 
 @dataclass
@@ -233,12 +339,18 @@ class Segment:
     size: int = 0
     downloaded: bool = False
     byte_range: str = ""  # e.g. "12132-31195" for byte-range requests
-    duration: float = 0.0          # seconds; set by parser when known (e.g. #EXTINF or <S d=…/>)
-    estimated_size: int = 0        # bytes; computed from stream bitrate × duration when size == 0
+    duration: float = 0.0  # seconds; set by parser when known (e.g. #EXTINF or <S d=…/>)
+    estimated_size: int = 0  # bytes; computed from stream bitrate × duration when size == 0
+    period_idx: int = 0  # DASH Period this segment belongs to (multi-period manifests)
+    encrypted: bool = False  # True when this segment's Period is DRM-protected
+    inline_data: bytes | None = None  # segment bytes carried by the manifest itself
 
-    def get_effective_size(self) -> int:
-        """Return real size if downloaded/known, otherwise the estimate."""
-        return self.size if self.size else self.estimated_size
+    def range_size(self) -> int:
+        """Byte length of ``byte_range`` ("a-b", inclusive), 0 when absent or open-ended."""
+        start, sep, end = self.byte_range.partition("-")
+        if not sep or not start.isdigit() or not end.isdigit():
+            return 0
+        return max(0, int(end) - int(start) + 1)
 
     def __repr__(self) -> str:
         dur_s = f", {self.duration:.3f}s" if self.duration else ""
@@ -250,6 +362,7 @@ class Stream:
     """
     Unified stream descriptor for both HLS and DASH content.
     """
+
     type: str
 
     id: str = ""
@@ -270,6 +383,7 @@ class Stream:
     video_range: str = ""
     hdcp_level: str = ""
     scan_type: str = ""
+    supplemental_codecs: str = ""
 
     # Audio-only
     default: bool = False
@@ -288,13 +402,14 @@ class Stream:
 
     drm: DRMInfo = field(default_factory=DRMInfo)
 
-    encryption_method: Optional[str] = None
-    key_uri: Optional[str] = None
-    key_data: Optional[bytes] = None
-    iv: Optional[str] = None
+    key_data: bytes | None = None
+    iv: str | None = None
 
-    playlist_url: Optional[str] = None
-    segments: List[Segment] = field(default_factory=list)
+    # Smooth Streaming / ISM: raw CodecPrivateData (set by manifest/ism.py, consumed by velora/_ism_postproc.py)
+    codec_private_data: bytes | None = None
+
+    playlist_url: str | None = None
+    segments: list[Segment] = field(default_factory=list)
 
     selected: bool = False
     duration: float = 0.0
@@ -303,10 +418,12 @@ class Stream:
     supports_live_decryption: bool = True  # Default True, parsers will set False when needed
     is_live: bool = False
     is_wvtt_mp4: bool = False
+    no_range_split: bool = False
 
     # ── Size estimation ───────────────────────────────────────────────────────
     # Populated by compute_estimated_size(); do not set manually.
-    estimated_size: int = 0        # bytes; total stream size estimate
+    estimated_size: int = 0  # bytes; total stream size estimate
+    estimated_size_exact: bool = False  # True when estimated_size is a real byte total (manifest byte ranges / sizes), False when derived from the nominal bitrate
 
     def add_segment(self, seg: Segment) -> None:
         self.segments.append(seg)
@@ -323,13 +440,18 @@ class Stream:
         3. Fallback: ``(avg_bitrate or bitrate or bitrate_override) × duration``
            using the stream-level duration.
 
-        The result is stored in ``self.estimated_size`` and also returned.
+        The result is stored in ``self.estimated_size`` and also returned;
+        ``self.estimated_size_exact`` tells whether it is a real byte total
+        (every media segment has a known size) or a bitrate-derived guess.
         """
-        # 1. Real sizes from already-downloaded segments
+        # 1. Real sizes from the manifest (byte ranges) or already-downloaded segments
         real_total = sum(s.size for s in self.segments if s.size)
         if real_total:
             self.estimated_size = real_total
+            self.estimated_size_exact = all(s.size for s in self.segments if s.seg_type == "media")
             return self.estimated_size
+
+        self.estimated_size_exact = False
 
         # 2. Per-segment estimates (set by parser from per-segment duration × bitrate)
         seg_est_total = sum(s.estimated_size for s in self.segments if s.estimated_size)
@@ -345,20 +467,6 @@ class Stream:
 
         self.estimated_size = 0
         return 0
-
-    @property
-    def estimated_size_display(self) -> str:
-        """Human-readable estimated size, e.g. '1.2 GB', '450 MB', '820 KB'."""
-        b = self.estimated_size
-        if not b:
-            return "N/A"
-        if b >= 1_073_741_824:
-            return f"~{b / 1_073_741_824:.2f} GB"
-        if b >= 1_048_576:
-            return f"~{b / 1_048_576:.1f} MB"
-        if b >= 1_024:
-            return f"~{b / 1_024:.0f} KB"
-        return f"~{b} B"
 
     # ─── Display helpers ───────────────────────────────────────────────────────
     @property
@@ -392,28 +500,29 @@ class Stream:
             return 0.0
 
     def get_type_display(self) -> str:
-        base = {"video": "Video", "audio": "Audio", "subtitle": "Subtitle", "image": "Thumbnail"}.get(self.type, self.type.capitalize())
+        base = {"video": "Video", "audio": "Audio", "subtitle": "Subtitle", "image": "Thumbnail"}.get(
+            self.type, self.type.capitalize()
+        )
         return f"{base} *EXT" if self.is_external else base
-
-    def get_duration_display(self) -> str:
-        if self.duration <= 0:
-            return "N/A"
-        h = int(self.duration // 3600)
-        m = int((self.duration % 3600) // 60)
-        s = int(self.duration % 60)
-        return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
     def get_short_codec(self) -> str:
         from VibraVid.core.utils.codec import get_short_codec as _gsc
+
         return _gsc(self.type, self.codecs)
 
     def get_channel_label(self) -> str:
         from VibraVid.core.utils.codec import get_channel_label as _gcl
+
         return _gcl(self.channels) if self.channels else ""
 
     def get_hdr_display(self) -> str:
         vr = (self.video_range or "").upper()
         return vr if vr and vr != "SDR" else ""
+
+    @property
+    def encryption_method(self) -> str | None:
+        """Encryption mode (cenc/cbcs/SAMPLE-AES…), derived from the attached DRMInfo."""
+        return self.drm.method if self.drm else None
 
     def get_flags_display(self) -> str:
         flags = []
@@ -426,7 +535,7 @@ class Stream:
         if self.default:
             flags.append("Default")
         return f"[{', '.join(flags)}]" if flags else ""
-    
+
     def __str__(self) -> str:
         """
         Human-readable one-liner for logger.info and debug output.
@@ -442,22 +551,51 @@ class Stream:
             flags = self.get_flags_display() or None
             drm = self.drm.get_drm_display() if self.drm.is_encrypted() else None
             id_s = f"id={self.id!r}" if self.id else None
+            
+            seg_count = len(self.segments)
+            segs_s = f"segs={seg_count}" if seg_count else None
+            dur_s = f"~{format_duration(self.duration)}" if self.bitrate and self.duration > 0 else None
+            size_s = None
+            if self.bitrate and self.duration > 0:
+                from VibraVid.core.velora.util.formatting import format_size as _format_size
+                est_size = self.compute_estimated_size()
+                if est_size:
+                    size_s = f"~{_format_size(est_size)}"
+            
+            kid_s = f"KID={self.drm.get_kid_display()}" if self.drm.is_encrypted() and self.drm.get_kid_display() else None
 
             if self.type == "video":
                 fps_s = f"{self.fps_float:.0f}fps" if self.fps_float else None
                 vrange = self.video_range if self.video_range and self.video_range != "SDR" else None
                 avg_s = self.avg_bitrate_display or None
                 scan_s = self.scan_type if self.scan_type and self.scan_type != "progressive" else None
-                parts = [id_s, self.resolution or None, self.bitrate_display if self.bitrate else None, avg_s, codec, fps_s, vrange, scan_s, drm]
+                parts = [
+                    id_s,
+                    self.resolution or None,
+                    self.bitrate_display if self.bitrate else None,
+                    avg_s,
+                    codec,
+                    fps_s,
+                    vrange,
+                    scan_s,
+                    segs_s,
+                    dur_s,
+                    size_s,
+                    drm,
+                    kid_s,
+                ]
 
             elif self.type == "audio":
                 ch = self.get_channel_label() or (self.channels if self.channels else None)
                 sr = f"{self.sample_rate}Hz" if self.sample_rate else None
-                parts = [id_s, lang, self.bitrate_display if self.bitrate else None, codec, ch, sr, flags, drm]
+                parts = [
+                    id_s, lang, self.bitrate_display if self.bitrate else None, codec, ch, sr, flags,
+                    segs_s, dur_s, size_s, drm, kid_s,
+                ]
 
             else:  # subtitle
                 wvtt_tag = "wvtt-mp4" if self.is_wvtt_mp4 else None
-                parts = [id_s, lang, codec, wvtt_tag, flags]
+                parts = [id_s, lang, codec, wvtt_tag, flags, segs_s, dur_s, size_s, drm, kid_s]
 
             filtered = [p for p in parts if p]
             return f"Stream({self.type} | {' | '.join(filtered)})"
@@ -473,11 +611,11 @@ class Stream:
 
         if self.type == "video":
             return f"Stream(video, {self.resolution}{hdr_s}, {self.bitrate_display}{drm_s})"
-        
+
         if self.type == "audio":
             flags = self.get_flags_display()
             return f"Stream(audio, {lang_s}{f' {flags}' if flags else ''}, {self.bitrate_display}{drm_s})"
-        
+
         flags = self.get_flags_display()
         wvtt_s = " [wvtt-mp4]" if self.is_wvtt_mp4 else ""
         return f"Stream({self.type}, {lang_s}{f' {flags}' if flags else ''}{wvtt_s})"

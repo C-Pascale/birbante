@@ -1,14 +1,12 @@
 # 13.03.26
 
-from typing import Optional, Set
 
 from rich.table import Table
 from rich.text import Text
 
-from VibraVid.core.utils.codec import get_channel_label
 from VibraVid.core.manifest.stream import Stream as _Stream
-from VibraVid.utils.console.shared_styles import create_styled_table, TableStyle
-
+from VibraVid.core.utils.codec import get_channel_label
+from VibraVid.utils.console.shared_styles import TableStyle, create_styled_table
 
 _COL_VIDEO = "cyan"
 _COL_AUDIO = "green"
@@ -34,7 +32,7 @@ _HDR_STYLE = {
 TABLE_STYLE = TableStyle.MODERN_ROUNDED
 
 
-def _c(text: str, colour: Optional[str]) -> Text:
+def _c(text: str, colour: str | None) -> Text:
     return Text(str(text), style=colour) if colour else Text(str(text))
 
 
@@ -47,11 +45,17 @@ def sort_streams_key(s):
     return (order, int(is_ext), -bitrate)
 
 
-def build_table(streams: list, selected: Optional[Set[int]] = None, cursor: Optional[int] = None, window_size: int = 15, highlight_cursor: bool = True) -> Table:
+def build_table(
+    streams: list,
+    selected: set[int] | None = None,
+    cursor: int | None = None,
+    window_size: int = 15,
+    highlight_cursor: bool = True,
+) -> Table:
     """
     Build and return a Rich stream-selection table.
 
-    Display order: Video (bitrate desc) → Audio (bitrate desc) → Subtitle.
+    Display order: Video (bitrate desc) -> Audio (bitrate desc) -> Subtitle.
     External streams (*EXT) appear at the end of their category.
     """
     table = create_styled_table(TABLE_STYLE)
@@ -65,8 +69,8 @@ def build_table(streams: list, selected: Optional[Set[int]] = None, cursor: Opti
         ("Bitrate", "right"),
         ("Codec", "left"),
         ("Channels", "center"),
+        ("Language", "left"),
         ("Extra", "center"),
-        ("Language", "left")
     ]
     for name, justify in cols:
         table.add_column(name, justify=justify, no_wrap=True)
@@ -83,8 +87,8 @@ def build_table(streams: list, selected: Optional[Set[int]] = None, cursor: Opti
             start = max(0, end - window_size)
     else:
         start, end = 0, total
-    
-    _ellipsis = ("…", "", "", "", "", "", "", "", "", "", "")
+
+    _ellipsis = ("...", "", "", "", "", "", "", "", "", "", "")
     if interactive and start > 0:
         table.add_row(*_ellipsis)
 
@@ -99,21 +103,21 @@ def build_table(streams: list, selected: Optional[Set[int]] = None, cursor: Opti
         if isinstance(s, _Stream):
             stype_label = s.get_type_display()
 
-            is_sel = (s.selected if not interactive else (orig_idx in (selected or set())))
+            is_sel = s.selected if not interactive else (orig_idx in (selected or set()))
             res = s.resolution if s.type == "video" else ""
-            hdr = s.get_hdr_display() if s.type == "video" else ""
+            hdr = (s.get_hdr_display() if s.type == "video" else "") or s.name
             bitrate = s.bitrate_display if s.bitrate else ""
             codec = s.get_short_codec()
             channels = get_channel_label(s.channels) if s.channels else ""
             language = s.language if s.language not in ("und", "") else ""
-            drm = s.drm.get_drm_display() if s.drm and s.drm.is_encrypted() else ""
+            drm = s.drm.get_drm_display() if s.drm and (s.drm.is_encrypted() or s.drm.get_all_drm_types()) else ""
 
         else:
             # Legacy StreamInfo compatibility
             stype_label = getattr(s, "type", "")
             if is_ext and "*EXT" not in stype_label:
                 stype_label = f"{stype_label} *EXT"
-            is_sel = (orig_idx in (selected or set()) if interactive else getattr(s, "selected", False))
+            is_sel = orig_idx in (selected or set()) if interactive else getattr(s, "selected", False)
             res = getattr(s, "resolution", "") if stype_raw.lower() == "video" else ""
             hdr = ""
             bw = getattr(s, "bandwidth", "") or ""
@@ -142,8 +146,8 @@ def build_table(streams: list, selected: Optional[Set[int]] = None, cursor: Opti
             _c(bitrate, _COL_BITRATE if bitrate else None),
             _c(codec, _COL_CODEC if codec else None),
             _c(channels, "white" if channels else None),
-            _c(hdr, hdr_col),
             _c(language, _COL_LANG if language else None),
+            _c(hdr, hdr_col),
             style=row_style,
         )
 

@@ -5,16 +5,15 @@ import os
 from rich.console import Console
 from rich.prompt import Prompt
 
-from VibraVid.utils import os_manager, start_message
-from VibraVid.services._base import site_constants, Entries, anime_folder
-from VibraVid.services._base.tv_display_manager import manage_selection, map_episode_path
-
 from VibraVid.core.downloader import MP4_Downloader
-
+from VibraVid.core.ui.tracker import context_tracker
 from VibraVid.player.sweetpixel import VideoSource
+from VibraVid.services._base import Entries, anime_folder, site_constants
+from VibraVid.services._base.tv_display_manager import manage_selection, map_episode_path
+from VibraVid.services._base.tv_download_manager import _is_user_stop_requested
+from VibraVid.utils import os_manager, start_message
 
 from .scrapper import ScrapSerie
-
 
 console = Console()
 msg = Prompt()
@@ -26,16 +25,16 @@ def download_film(select_title: Entries):
     """
     start_message()
     scrape_serie = ScrapSerie(select_title.url, site_constants.FULL_URL)
-    episodes = scrape_serie.get_episodes() 
+    episodes = scrape_serie.get_episodes()
 
     # Get episode information
     episode_data = episodes[0]
-    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} → ([cyan]{scrape_serie.get_name()}) \n")
+    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} -> ([cyan]{scrape_serie.get_name()}) \n")
 
     # Define filename and path for the downloaded video
     serie_name_with_year = os_manager.get_sanitize_file(scrape_serie.get_name(), select_title.year)
     mp4_name = f"{serie_name_with_year}.mp4"
-    mp4_path = anime_folder(serie_name_with_year.replace('.mp4', ''))
+    mp4_path = anime_folder(serie_name_with_year.replace(".mp4", ""))
 
     # Create output folder
     os_manager.create_path(mp4_path)
@@ -48,10 +47,7 @@ def download_film(select_title: Entries):
         video_source.close()
 
     # Start downloading
-    return MP4_Downloader(
-        url=str(mp4_link).strip(),
-        path=os.path.join(mp4_path, mp4_name)
-    )
+    return MP4_Downloader(url=str(mp4_link).strip(), path=os.path.join(mp4_path, mp4_name))
 
 
 def download_episode(episode_data, index_select, scrape_serie):
@@ -59,14 +55,26 @@ def download_episode(episode_data, index_select, scrape_serie):
     Downloads a specific episode from the specified season.
     """
     start_message()
-    
+
     # Episode number is 1-based
     episode_number = index_select + 1
     episode_name = f"Episode {episode_number}"
     series_name = scrape_serie.get_name()
-    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} → [cyan]{series_name} ([cyan]E{episode_number}) \n")
+    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} -> [cyan]{series_name} ([cyan]E{episode_number}) \n")
 
-    path_components, filename = map_episode_path(series_name=series_name, series_year=None, season_number=1, episode_number=episode_number, episode_name=episode_name, absolute_number=episode_number)
+    # Add episode information to context tracker
+    context_tracker.season = 1
+    context_tracker.episode = episode_number
+    context_tracker.episode_name = episode_name
+
+    path_components, filename = map_episode_path(
+        series_name=series_name,
+        series_year=None,
+        season_number=1,
+        episode_number=episode_number,
+        episode_name=episode_name,
+        absolute_number=episode_number,
+    )
     episode_path = anime_folder(*path_components)
     episode_filename = f"{filename}.mp4"
 
@@ -81,27 +89,21 @@ def download_episode(episode_data, index_select, scrape_serie):
         video_source.close()
 
     # Start downloading
-    return MP4_Downloader(
-        url=str(mp4_link).strip(),
-        path=os.path.join(episode_path, episode_filename)
-    )
+    return MP4_Downloader(url=str(mp4_link).strip(), path=os.path.join(episode_path, episode_filename))
 
-def download_series(select_title: Entries, season_selection: str = None, episode_selection: str = None, scrape_serie = None):
+
+def download_series(
+    select_title: Entries, season_selection: str = None, episode_selection: str = None, scrape_serie=None
+):
     """
     Handle downloading a complete series.
-
-    Parameters:
-        - select_season (Entries): Series metadata from search
-        - season_selection (str, optional): Pre-defined season selection that bypasses manual input
-        - episode_selection (str, optional): Pre-defined episode selection that bypasses manual input
-        - scrape_serie (Any, optional): Pre-existing scraper instance to avoid recreation
     """
     start_message()
 
     # Create scrap instance
     if not scrape_serie:
         scrape_serie = ScrapSerie(select_title.url, site_constants.FULL_URL)
-    episodes = scrape_serie.get_episodes() 
+    episodes = scrape_serie.get_episodes()
 
     # Get episode count
     console.print(f"\n[green]Episodes count: [red]{len(episodes)}")
@@ -116,18 +118,24 @@ def download_series(select_title: Entries, season_selection: str = None, episode
 
     # Download selected episodes
     if len(list_episode_select) == 1 and last_command != "*":
-        obj_episode = episodes[list_episode_select[0]-1]
-        return download_episode(obj_episode, list_episode_select[0]-1, scrape_serie)
-
-    # Download all other episodes selected
+        obj_episode = episodes[list_episode_select[0] - 1]
+        return download_episode(obj_episode, list_episode_select[0] - 1, scrape_serie)
     else:
         for i_episode in list_episode_select:
-            obj_episode = episodes[i_episode-1]
-            path, kill_handler, msg_error = download_episode(obj_episode, i_episode-1, scrape_serie)
+            if _is_user_stop_requested():
+                console.print("[yellow]Download interrupted by user.")
+                break
+
+            obj_episode = episodes[i_episode - 1]
+            try:
+                path, kill_handler, msg_error = download_episode(obj_episode, i_episode - 1, scrape_serie)
+            except Exception as e:
+                console.print(f"[red]Error in episode {i_episode}: {e}")
+                continue
 
             if msg_error:
-                console.print(f"[red]{msg_error}")
-                kill_handler = True
-            
-            if kill_handler:
+                console.print(f"[red]Episode {i_episode}: {msg_error}")
+
+            if _is_user_stop_requested():
+                console.print("[yellow]Download interrupted by user.")
                 break

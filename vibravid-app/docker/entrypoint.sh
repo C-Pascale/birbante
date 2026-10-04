@@ -1,6 +1,4 @@
 #!/bin/sh
-# Container entrypoint — handles PUID/PGID remapping, first-run Conf seeding,
-# and Django migrations before handing off to the application.
 set -e
 
 # ── 1. PUID / PGID remapping ─────────────────────────────────────────────────
@@ -19,17 +17,26 @@ if [ -n "$PGID" ] && [ "$PGID" != "$CURRENT_GID" ]; then
 fi
 
 if [ -n "$PUID" ] || [ -n "$PGID" ]; then
-    chown -R appuser:appuser /app/Video /app/Conf /app/data /app/logs /app/.cache 2>/dev/null || true
+    chown -R appuser:appuser /app/Video /app/Conf /app/data /app/logs /app/.cache /home/appuser/.local/bin/binary 2>/dev/null || true
 fi
 
+# Create a logs cache directory for the appuser to write to, if it doesn't exist.
+mkdir -p /app/.cache/logs
+chown appuser:appuser /app/.cache /app/.cache/logs 2>/dev/null || true
+
 # ── 2. First-run Conf seeding ─────────────────────────────────────────────────
-# If the Conf volume is empty (first start), seed it from the defaults baked
-# into the image at build time. Existing volumes are never touched.
 if [ -z "$(ls -A /app/Conf 2>/dev/null)" ]; then
     echo "VibraVid: seeding /app/Conf from image defaults..."
     cp -r /app/Conf.defaults/. /app/Conf/
     chown -R appuser:appuser /app/Conf
 fi
+
+# ── 2a. Pre-fetch lazily-downloaded binaries (velora, flux) ──────────────────
+gosu appuser python -c "
+from VibraVid.setup.checker import check_velora, check_flux
+check_velora()
+check_flux()
+" || echo "VibraVid: binary pre-fetch failed, will retry lazily at runtime"
 
 # ── 2b. Docker socket access (in-app updater) ────────────────────────────────
 if [ -S /var/run/docker.sock ]; then

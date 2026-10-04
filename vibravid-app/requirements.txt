@@ -1,11 +1,17 @@
 bs4
+requests
+httpx
 rich
+json5
 ttconv
 unidecode
 curl_cffi
+certifi
 pathvalidate
 ua-generator
 pywidevine
 pyplayready
 pycryptodomex
 mutagen
+textual
+Pillow

@@ -1,87 +1,49 @@
 # 10.04.26
 
-import re
 import logging
 import platform
+import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any
 
 from rich.console import Console
 
-from VibraVid.utils import config_manager
+from VibraVid.core.decryptor import KeysManager
+from VibraVid.core.manifest.custom import CustomParser, is_custom_manifest
+from VibraVid.core.manifest.ism import ISMParser
 from VibraVid.core.manifest.m3u8 import HLSParser
 from VibraVid.core.manifest.mpd import DashParser
-from VibraVid.core.manifest.ism import ISMParser
 from VibraVid.core.manifest.stream import Stream
-from VibraVid.utils.http_client import create_client, get_headers
-from VibraVid.provider.tmdb import tmdb_client
-
-from VibraVid.core.ui.tracker import download_tracker
 from VibraVid.core.ui.bar_manager import DownloadBarManager
+from VibraVid.core.ui.tracker import context_tracker, download_tracker
 from VibraVid.core.ui.ui import build_table
-from VibraVid.core.utils.selector import StreamSelector, StreamSelectorFormatter
-from VibraVid.core.utils.language import resolve_locale, LANGUAGE_MAP
+from VibraVid.core.utils.codec import (
+    AUDIO_EXTENSIONS,
+    SUBTITLE_CODEC_MAP,
+    SUBTITLE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    format_disposition_flags,
+)
+from VibraVid.core.utils.language import LANGUAGE_MAP, language_variants, resolve_locale, subtitle_flags
+from VibraVid.core.utils.resolution import classify_resolution
+from VibraVid.core.utils.selector import FilterSpec, StreamSelector, StreamSelectorFormatter
 from VibraVid.core.utils.stream_selector_ui import InteractiveStreamSelector
-from VibraVid.core.utils.codec import VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS, SUBTITLE_CODEC_MAP
-from VibraVid.core.velora.subtitle import build_ext_track_label, is_valid_format, ext_from_url, normalize_sub_filename
-from VibraVid.core.decryptor import KeysManager
-
+from VibraVid.core.velora.subtitle import build_ext_track_label, ext_from_url, is_valid_format, normalize_sub_filename
+from VibraVid.core.velora.util._subtitle_segments import get_subtitle_resolve_workers, resolve_subtitle_segments_sync
+from VibraVid.provider.tmdb import tmdb_client
+from VibraVid.utils import config_manager
 
 logger = logging.getLogger(__name__)
 auto_select = config_manager.config.get_bool("DOWNLOAD", "auto_select")
 
 
-def resolve_subtitle_url_sync(url: str, headers: Dict) -> Tuple[str, str]:
-    """
-    Synchronously probe *url* to determine the real subtitle format.
-
-    If the response is an HLS manifest (``#EXTM3U``), the first media segment
-    URL is extracted and its extension is used.  Returns ``(final_url, ext)``
-    where *ext* may be an empty string if nothing recognisable was found.
-    """
-    from urllib.parse import urljoin
-    try:
-        hdrs = dict(headers)
-        hdrs.setdefault("User-Agent", get_headers().get("User-Agent", ""))
-        logger.info(f"resolve_subtitle_url_sync: probing {url!r}")
-
-        with create_client(headers=hdrs, timeout=15, follow_redirects=True) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            text = resp.text.strip()
-    except Exception as exc:
-        logger.info(f"resolve_subtitle_url_sync: request failed for {url!r}: {exc}")
-        return url, ext_from_url(url, "")
-
-    if text.startswith("#EXTM3U"):
-        for line in text.splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                absolute_url = urljoin(url, line)
-                resolved_ext = ext_from_url(absolute_url, "")
-                logger.info(f"Resolved HLS subtitle manifest -> segment {line!r} (ext={resolved_ext!r})")
-                return absolute_url, resolved_ext
-        
-        logger.info(f"resolve_subtitle_url_sync: manifest at {url!r} had no segments")
-        return url, ""
-
-    content_type = resp.headers.get("content-type", "").lower()
-    for mime, ext in (
-        ("vtt", "vtt"), ("webvtt", "vtt"), ("srt", "srt"),
-        ("ttml", "ttml"), ("xml", "xml"), ("dfxp", "dfxp"),
-    ):
-        if mime in content_type:
-            return url, ext
-    
-    return url, ext_from_url(url, "")
-
-
-def lang_variants(normalized_lang: str) -> Set[str]:
+def lang_variants(normalized_lang: str) -> set[str]:
     """Return every LANGUAGE_MAP key that resolves to *normalized_lang*."""
     if not normalized_lang:
         return set()
-    variants: Set[str] = {normalized_lang, normalized_lang.lower()}
+    variants: set[str] = {normalized_lang, normalized_lang.lower()}
     variants.add(normalized_lang.split("-")[0].lower())
     for key, value in LANGUAGE_MAP.items():
         if value == normalized_lang or value.lower() == normalized_lang.lower():
@@ -91,7 +53,22 @@ def lang_variants(normalized_lang: str) -> Set[str]:
 
 
 class BaseMediaDownloader:
-    def __init__(self, url: str, output_dir: str, filename: str, headers: Optional[Dict] = None, key: Optional[Any] = None, cookies: Optional[Dict] = None, download_id: Optional[str] = None, site_name: Optional[str] = None, manifest_content: Optional[str] = None, manifest_protocol: Optional[str] = None, manifest_refresh_fn=None) -> None:
+    def __init__(
+        self,
+        url: str,
+        output_dir: str,
+        filename: str,
+        headers: dict | None = None,
+        key: Any | None = None,
+        cookies: dict | None = None,
+        download_id: str | None = None,
+        site_name: str | None = None,
+        manifest_content: str | None = None,
+        manifest_protocol: str | None = None,
+        manifest_refresh_fn=None,
+        has_drm: bool = False,
+        display_selected_only: bool = False,
+    ) -> None:
         self.url = url
         self.output_dir = Path(output_dir)
         self.filename = filename
@@ -100,17 +77,19 @@ class BaseMediaDownloader:
         self.manifest_content = manifest_content
         self.manifest_protocol = (manifest_protocol or "").lower() or None
         self.key = key
+        self.has_drm = has_drm
         self.cookies = cookies or {}
         self.download_id = download_id
         self.site_name = site_name
 
         # Manifest and stream data
-        self.streams: List[Stream] = []
+        self.streams: list[Stream] = []
         self.manifest_type: str = "Unknown"
-        self.raw_m3u8: Optional[Path] = None
-        self.raw_mpd: Optional[Path] = None
-        self.raw_ism: Optional[Path] = None
-        self.status: Optional[dict] = None
+        self.raw_m3u8: Path | None = None
+        self.raw_mpd: Path | None = None
+        self.raw_ism: Path | None = None
+        self.raw_custom: Path | None = None
+        self.status: dict | None = None
 
         # Custom selection filters (take precedence over config)
         self._sv: str = "best"
@@ -122,19 +101,23 @@ class BaseMediaDownloader:
         self.external_audios: list = []
         self.external_other_tracks: list = []
         self.other_tracks: list = []
-        self.custom_filters: Optional[Dict] = None
-        self.license_url: Optional[str] = None
-        self.drm_type: Optional[str] = None
+        self.custom_filters: dict | None = None
+        self.display_selected_only = display_selected_only
+        self.license_url: str | None = None
+        self.drm_type: str | None = None
+
+        # Manual override for HLS segment encryption (method/key_bytes/iv)
+        self.hls_enc_override: dict | None = None
 
         # Progress-bar label tables — built in _prepare_labels()
         self._video_label: str = ""
         self._video_task_key: str = "vid_main"
         self._has_video: bool = True
-        self._audio_labels: Dict[str, str] = {}
-        self._audio_task_keys: List[Tuple[str, str]] = []
-        self._sub_labels: Dict[str, str] = {}
-        self._sub_labels_by_task_key: Dict[str, str] = {}
-        self._sub_task_keys: List[Tuple[str, str]] = []
+        self._audio_labels: dict[str, str] = {}
+        self._audio_task_keys: list[tuple[str, str]] = []
+        self._sub_labels: dict[str, str] = {}
+        self._sub_labels_by_task_key: dict[str, str] = {}
+        self._sub_task_keys: list[tuple[str, str]] = []
 
         # Thread-safe output filename collision tracking (subtitle streams)
         self._assigned_sub_names: set = set()
@@ -146,19 +129,20 @@ class BaseMediaDownloader:
 
         if self.download_id:
             _type = (
-                "Movie" if config_manager.config.get("OUTPUT", "movie_folder_name") in str(self.output_dir)
-                else "TV"    if config_manager.config.get("OUTPUT", "serie_folder_name") in str(self.output_dir)
-                else "Anime" if config_manager.config.get("OUTPUT", "anime_folder_name") in str(self.output_dir)
+                "Movie"
+                if config_manager.config.get("OUTPUT", "movie_folder_name") in str(self.output_dir)
+                else "TV"
+                if config_manager.config.get("OUTPUT", "serie_folder_name") in str(self.output_dir)
+                else "Anime"
+                if config_manager.config.get("OUTPUT", "anime_folder_name") in str(self.output_dir)
                 else "other"
             )
-            download_tracker.start_download(
-                self.download_id, self.filename, self.site_name or "Unknown", _type
-            )
+            download_tracker.start_download(self.download_id, self.filename, self.site_name or "Unknown", _type)
 
     def set_key(self, key: Any) -> None:
         self.key = key.get_keys_list() if isinstance(key, KeysManager) else key
 
-    def parse_stream(self, show_table: bool = True) -> List[Stream]:
+    def parse_stream(self, show_table: bool = True) -> list[Stream]:
         """Fetch manifest → parse streams → apply selection → print table."""
         if self.download_id:
             download_tracker.update_status(self.download_id, "Parsing ...")
@@ -173,6 +157,8 @@ class BaseMediaDownloader:
             effective = "dash"
         elif url_lower.endswith(".ism") or url_lower.endswith(".ism/manifest"):
             effective = "ism"
+        elif content and is_custom_manifest(content):
+            effective = "custom"
         else:
             effective = proto or "hls"
 
@@ -181,8 +167,10 @@ class BaseMediaDownloader:
             parser = DashParser(self.url, self.headers, content=content)
         elif effective == "ism":
             parser = ISMParser(self.url, self.headers, content=content)
+        elif effective == "custom":
+            parser = CustomParser(self.url, self.headers, content=content)
         else:
-            parser = HLSParser(self.url, self.headers, content=content)
+            parser = HLSParser(self.url, self.headers, content=content, has_drm=self.has_drm)
 
         if not parser.fetch_manifest():
             logger.error("BaseMediaDownloader: manifest fetch failed")
@@ -194,25 +182,33 @@ class BaseMediaDownloader:
         elif isinstance(parser, ISMParser):
             self.raw_ism = parser.save_raw(self._tmp_dir)
             self.manifest_type = "ISM"
+        elif isinstance(parser, CustomParser):
+            self.raw_custom = parser.save_raw(self._tmp_dir)
+            self.manifest_type = "DASH"
         else:
             self.raw_m3u8 = parser.save_raw(self._tmp_dir)
             self.manifest_type = "HLS"
 
         self.streams = [s for s in parser.parse_streams() if s.type != "image"]
 
-        if auto_select:
+        if auto_select or context_tracker.video_quality:
             self._apply_selection()
         else:
             selector = InteractiveStreamSelector(self.streams, window_size=15)
             selector.run()
+
+        self._register_dv_companion()
 
         for ext in self.external_subtitles:
             lang = ext.get("language", "")
             selected = self._ext_track_matches(ext, "subtitle")
             ext["_selected"] = selected
             fake = Stream(
-                type="subtitle", language=lang, name=ext.get("name", ""),
-                selected=selected, is_external=True,
+                type="subtitle",
+                language=lang,
+                name=ext.get("name", ""),
+                selected=selected,
+                is_external=True,
             )
             fake.id = "EXT"
             self.streams.append(fake)
@@ -222,8 +218,11 @@ class BaseMediaDownloader:
             selected = self._ext_lang_matches(lang, "audio")
             ext["_selected"] = selected
             fake = Stream(
-                type="audio", language=lang, name=ext.get("name", ""),
-                selected=selected, is_external=True,
+                type="audio",
+                language=lang,
+                name=ext.get("name", ""),
+                selected=selected,
+                is_external=True,
             )
             fake.id = "EXT"
             self.streams.append(fake)
@@ -240,8 +239,11 @@ class BaseMediaDownloader:
                 lang = ""
 
             fake = Stream(
-                type=kind, language=lang, name=ext.get("name", ""),
-                selected=True, is_external=True,
+                type=kind,
+                language=lang,
+                name=ext.get("name", ""),
+                selected=True,
+                is_external=True,
             )
 
             fake.id = "EXT"
@@ -251,37 +253,103 @@ class BaseMediaDownloader:
                     fake.video_range = "DV"
                 elif tag_up in ("HDR10", "HDR10PLUS", "HDR10+", "HDR"):
                     fake.video_range = "HDR10+"
-            
+
             self.streams.append(fake)
 
         if show_table and self.streams:
             console = Console(force_terminal=True if platform.system().lower() != "windows" else None)
-            console.print(build_table(self.streams))
+            console.print(build_table(self._streams_for_display()))
 
         return self.streams
 
-    def get_metadata(self) -> Tuple[str, str, str]:
+    def _dv_companion_stream(self) -> "Stream | None":
+        """The DV companion stream marked by the selector, downloaded alongside the other tracks."""
+        return next(
+            (s for s in self.streams if getattr(s, "dv_companion", False) and not s.is_external),
+            None,
+        )
+
+    def _register_dv_companion(self) -> None:
+        """If a DV companion stream is present, register it as an "other_track" for download."""
+        companion = self._dv_companion_stream()
+        if companion is None:
+            return
+        
+        if any((t.get("type") or "").strip().lower() == "video:dv" for t in self.other_tracks):
+            return
+
+        quality = str(getattr(companion, "dv_companion_quality", "") or "worst").strip() or "worst"
+        self.other_tracks = [*self.other_tracks, {"type": "video:dv", "url": self.url, "quality": quality}]
+        logger.info("hybrid: companion DV registrato come other_track (quality=%r, id=%s)", quality, companion.id)
+
+    def _streams_for_display(self) -> list[Stream]:
+        """Return the list of streams to display in the table, filtered by self.display_selected_only if set."""
+        if self.display_selected_only:
+            selected = [s for s in self.streams if getattr(s, "selected", False)]
+            if selected:
+                return selected
+
+        return self.streams
+
+    def get_metadata(self) -> tuple[str, str, str]:
         return (str(self.raw_m3u8), str(self.raw_mpd), str(self.raw_ism))
 
-    def get_status(self) -> Dict:
-        return self.status or self._build_status([], [])
-
-    def start_download(self) -> Dict[str, Any]:
+    def start_download(self) -> dict[str, Any]:
         raise NotImplementedError("Subclasses must implement start_download()")
 
     def _apply_selection(self) -> None:
-        f     = self.custom_filters or {}
-        v_cfg = f.get("video")    or config_manager.config.get("DOWNLOAD", "select_video")
-        a_cfg = f.get("audio")    or config_manager.config.get("DOWNLOAD", "select_audio")
+        f = self.custom_filters or {}
+        requested_quality = context_tracker.video_quality
+        v_cfg = "best" if requested_quality else f.get("video") or config_manager.config.get("DOWNLOAD", "select_video")
+        a_cfg = f.get("audio") or config_manager.config.get("DOWNLOAD", "select_audio")
         s_cfg = f.get("subtitle") or config_manager.config.get("DOWNLOAD", "select_subtitle")
-        selector = StreamSelector(v_cfg, a_cfg, s_cfg, formatter=StreamSelectorFormatter())
-        self._sv, self._sa, self._ss = selector.apply(self.streams)
+
+        def _pref(key: str, default: bool = False, section: str = "DOWNLOAD") -> bool:
+            return bool(f.get(key, config_manager.config.get_bool(section, key, default=default)))
+
+        selector = StreamSelector(
+            v_cfg,
+            a_cfg,
+            s_cfg,
+            formatter=StreamSelectorFormatter(),
+            prefer_h265=_pref("prefer_h265"),
+            prefer_hdr10=_pref("prefer_hdr10"),
+            prefer_drm=_pref("prefer_drm"),
+            require_drm=_pref("require_drm"),
+            minimum_video_height=0 if requested_quality else int(f.get("minimum_video_height") or config_manager.config.get("DOWNLOAD", "minimum_video_height", default=0) or 0),
+            strict_no_match=context_tracker.skip_no_match,
+            dv_auto=_pref("dv_auto", True, section="CODEC"),
+            mux_dtsx=_pref("mux_dtsx", False, section="CODEC"),
+            drop_clear_av=bool(f.get("drop_clear_av", False)),
+            dv_top_tier_tolerance=f.get("dv_top_tier_tolerance"),
+        )
+        selectable = self.streams
+        if requested_quality:
+            from VibraVid.core.utils.quality import stream_quality
+            for stream in self.streams:
+                if stream.type == "video":
+                    stream.selected = False
+            selectable = [s for s in self.streams if s.type != "video" or stream_quality(s) == requested_quality]
+            if not any(s.type == "video" for s in selectable):
+                raise ValueError(f"Requested quality {requested_quality} is not available for this video")
+        self._sv, self._sa, self._ss = selector.apply(selectable)
+        if requested_quality and not any(s.type == "video" and s.selected for s in selectable):
+            raise ValueError(f"No video track matches requested quality {requested_quality}")
+        self.no_match_skip = selector.no_match
 
     def _effective_filter(self, track_type: str) -> str:
         """Return the active selection filter for *track_type*, preferring custom_filters over config."""
         cf_key = "subtitle" if track_type == "subtitle" else "audio"
         cfg_key = "select_subtitle" if track_type == "subtitle" else "select_audio"
         return (self.custom_filters or {}).get(cf_key) or config_manager.config.get("DOWNLOAD", cfg_key) or ""
+
+    @staticmethod
+    def _ext_filter_tokens(cfg: str, track_type: str) -> list[str]:
+        """Split a select_audio/select_subtitle filter string into lowercase language tokens."""
+        if "=" in cfg:
+            spec = FilterSpec.parse(cfg, track_type)
+            return [t.strip().lower() for t in (spec.langs or "").split("|") if t.strip()]
+        return [t.strip().lower() for t in re.split(r"[|,]", cfg) if t.strip()]
 
     def _ext_lang_matches(self, lang: str, track_type: str) -> bool:
         """Return True if the external track with *lang* tag should be downloaded."""
@@ -291,20 +359,20 @@ class BaseMediaDownloader:
         if cfg.lower() == "false":
             return False
 
-        tokens = [t.strip().lower() for t in re.split(r"[|,]", cfg) if t.strip()]
+        tokens = self._ext_filter_tokens(cfg, track_type)
         lang_l = lang.strip().lower()
 
         for token in tokens:
             base_token = token.split("_")[0]
             if base_token in lang_l or lang_l.startswith(base_token):
                 return True
-            
+
             # ISO-639-2 three-letter → two-letter prefix match ("ita" → "it")
             if len(base_token) == 3 and base_token.isalpha() and lang_l.startswith(base_token[:2]):
                 return True
         return False
 
-    def _ext_track_matches(self, track: Dict, track_type: str) -> bool:
+    def _ext_track_matches(self, track: dict, track_type: str) -> bool:
         """
         Return True if *track* (a full external track dict with flag fields)
         matches the configured selection filter, including flag requirements.
@@ -316,7 +384,7 @@ class BaseMediaDownloader:
             return False
 
         lang = (track.get("language") or "").strip().lower()
-        tokens = [t.strip().lower() for t in re.split(r"[|,]", cfg) if t.strip()]
+        tokens = self._ext_filter_tokens(cfg, track_type)
 
         for token in tokens:
             parts = token.split("_")
@@ -344,15 +412,33 @@ class BaseMediaDownloader:
                     track_flags.add("sdh")
                 if not req_flags.issubset(track_flags):
                     continue
-            
+
             return True
 
         return False
 
     def _prepare_labels(self) -> None:
-        sel_video = [s for s in self.streams if s.type == "video"    and s.selected and not s.is_external]
-        sel_audio = [s for s in self.streams if s.type == "audio"    and s.selected and not s.is_external]
-        sel_subs  = [s for s in self.streams if s.type == "subtitle" and s.selected and not s.is_external]
+        sel_video = [s for s in self.streams if s.type == "video" and s.selected and not s.is_external]
+        sel_audio = [s for s in self.streams if s.type == "audio" and s.selected and not s.is_external]
+        sel_subs = [s for s in self.streams if s.type == "subtitle" and s.selected and not s.is_external]
+
+        # A track whose KID isn't covered by any provided key will never be downloaded
+        # (see _has_matching_key/_skip_stream_no_key)
+        sel_audio = [s for s in sel_audio if self._has_matching_key(s)]
+        sel_subs = [s for s in sel_subs if self._has_matching_key(s)]
+
+        # Keep only one subtitle stream per language+flag variant (e.g. "en", "en-forced", "en-sdh", etc.)
+        _seen_sub_variants: set[str] = set()
+        _unique_subs: list[Stream] = []
+        for s in sel_subs:
+            variant = f"{(s.resolved_language or s.language or 'und').lower()}{self._sub_discriminator(s)}"
+            if variant in _seen_sub_variants:
+                s.selected = False
+                logger.info(f"Subtitle dedup: variant '{variant}' already kept — dropping duplicate format={getattr(s, 'format', '') or '?'} id={getattr(s, 'id', '')}")
+                continue
+            _seen_sub_variants.add(variant)
+            _unique_subs.append(s)
+        sel_subs = _unique_subs
 
         self._has_video = bool(sel_video)
         if sel_video:
@@ -360,21 +446,44 @@ class BaseMediaDownloader:
             codec = v.get_short_codec() or v.codecs or ""
             res = v.resolution or "main"
             parts = []
+
             if codec:
                 parts.append(f"[yellow]\\[{codec}][/yellow]")
             if res:
-                parts.append(f"[green]{res}[/green]")
+                display_res = classify_resolution(v.width, v.height) if v.width and v.height else res
+                parts.append(f"[white]{display_res}[/white]")
             if v.bitrate:
                 parts.append(f"[blue]{v.bitrate_display}[/blue]")
+
+            if self.download_id:
+                quality = classify_resolution(v.width, v.height) if v.width and v.height else v.resolution
+                download_tracker.update_metadata(self.download_id, quality=quality)
             self._video_label = " ".join(parts)
-            self._video_task_key = f"vid_{res}"
+            codec_key = re.sub(r"[^a-z0-9]+", "", codec.lower()) if codec else ""
+            self._video_task_key = f"vid_{res}_{codec_key}" if codec_key else f"vid_{res}"
         else:
             self._video_label = ""
             self._video_task_key = "vid_main"
+        self._video_labels_by_task_key = {self._video_task_key: self._video_label}
+
+        companion = self._dv_companion_stream()
+        if companion is not None:
+            parts = []
+            codec = companion.get_short_codec() or companion.codecs or ""
+            if codec:
+                parts.append(f"[yellow]\\[{codec}][/yellow]")
+            if companion.width and companion.height:
+                parts.append(f"[white]{classify_resolution(companion.width, companion.height)}[/white]")
+            elif companion.resolution:
+                parts.append(f"[white]{companion.resolution}[/white]")
+            if companion.bitrate:
+                parts.append(f"[blue]{companion.bitrate_display}[/blue]")
+            self._video_labels_by_task_key[f"{self._video_task_key}_dv"] = " ".join(parts)
 
         self._audio_labels = {}
+        self._audio_labels_by_task_key = {}
         self._audio_task_keys = []
-        seen_normalized: Set[str] = set()
+        seen_normalized: set[str] = set()
 
         for s in sel_audio:
             lang = s.resolved_language or s.language or "und"
@@ -390,11 +499,16 @@ class BaseMediaDownloader:
 
             if s.default:
                 parts.append("[bold red][DEFAULT][/bold red]")
-            
+
             label = " ".join(parts)
             raw = (s.language or "und").lower()
             normalized = resolve_locale(raw) if raw else ""
-            task_lang = normalized.split("-")[0].lower() if normalized else raw
+            # Must match _stream_task_key's audio branch exactly (prefers resolved_language over
+            # the raw, possibly-compound s.language) or the label built here won't be found by
+            # key when the download actually runs, and the UI falls back to showing the raw
+            # task_key instead of this label.
+            key_lang = (s.resolved_language or s.language or "und").lower()
+            task_lang = key_lang.split("-")[0]
 
             if task_lang in seen_normalized:
                 logger.info(f"Audio {raw!r} already mapped as {task_lang!r} -- skip dup")
@@ -406,21 +520,21 @@ class BaseMediaDownloader:
                 self._audio_labels[variant] = label
             if s.id and ":" in s.id:
                 self._audio_labels.setdefault(s.id.split(":")[0].lower(), label)
+            self._audio_labels_by_task_key[f"aud_{task_lang}"] = label
 
             self._audio_task_keys.append((task_lang, label))
 
         self._sub_labels = {}
         self._sub_labels_by_task_key = {}
         self._sub_task_keys = []
-        seen_sub_keys: Set[str] = set()
+        seen_sub_keys: set[str] = set()
 
         for s in sel_subs:
             label = self._sub_stream_label(s)
             raw = (s.language or "und").lower()
-
-            # task_key mirrors _stream_task_key() in downloader.py
-            task_lang = raw.split("-")[0]
-            task_key  = f"sub_{task_lang}{self._sub_discriminator(s)}"
+            key_lang = (s.resolved_language or s.language or "und").lower()
+            task_lang = key_lang.split("-")[0]
+            task_key = f"sub_{task_lang}{self._sub_discriminator(s)}"
 
             name = (s.name or "").strip()
             if name:
@@ -453,26 +567,18 @@ class BaseMediaDownloader:
             lang_raw = s.language or "und"
             sfx = re.search(r"[-_](forced|cc|sdh|hi)$", lang_raw, re.I)
             lang_sfx = sfx.group(1).lower() if sfx else ""
-            forced  = s.forced  or lang_sfx == "forced"
-            cc      = s.is_cc   or lang_sfx == "cc"
-            sdh     = s.is_sdh  or lang_sfx == "sdh"
+            forced = s.forced or lang_sfx == "forced"
+            cc = s.is_cc or lang_sfx == "cc"
+            sdh = s.is_sdh or lang_sfx == "sdh"
             default = s.default and not forced
- 
+
             lang = s.resolved_language or lang_raw or "und"
             parts = [f"[bold white]{lang}[/bold white]"]
-            flags = []
 
-            if forced:
-                flags.append("[FORCED]")
-            if sdh:
-                flags.append("[SDH]")
-            if cc:
-                flags.append("[CC]")
-            if default:
-                flags.append("[DEFAULT]")
+            flags = format_disposition_flags(forced=forced, sdh=sdh, cc=cc, default=default)
             if flags:
-                parts.append(f"[bold red]{' '.join(flags)}[/bold red]")
- 
+                parts.append(f"[bold red]{flags}[/bold red]")
+
             if getattr(s, "is_wvtt_mp4", False):
                 ext_tag = "WVTT"
             else:
@@ -484,63 +590,88 @@ class BaseMediaDownloader:
                     # Try to derive from codec string
                     codec_lc = (s.codecs or "").lower().strip()
                     ext_tag = SUBTITLE_CODEC_MAP.get(codec_lc, "VTT")
- 
+
             return f"[yellow]\\[{ext_tag}][/yellow] {' '.join(parts)}"
         except Exception:
             return s.language or "und"
 
-    def _get_prebuilt_tasks(self) -> List[Tuple[str, str]]:
-        tasks: List[Tuple[str, str]] = []
+    def _get_prebuilt_tasks(self) -> list[tuple[str, str]]:
+        tasks: list[tuple[str, str]] = []
         if self._has_video:
             tasks.append((self._video_task_key, f"[bold cyan]Vid[/bold cyan] {self._video_label}"))
- 
-        seen: Set[str] = set()
+
+        dv_task_key = f"{self._video_task_key}_dv"
+        if self._dv_companion_stream() is not None:
+            dv_label = self._video_labels_by_task_key.get(dv_task_key, "")
+            tasks.append((dv_task_key, f"[bold cyan]Vid DV[/bold cyan] {dv_label}"))
+
+        seen: set[str] = set()
         for lang_code, label in self._audio_task_keys:
             key = f"aud_{lang_code}"
             if key not in seen:
                 seen.add(key)
                 tasks.append((key, f"[bold cyan]Aud[/bold cyan] {label}"))
- 
+
         # ── Subtitle media streams (wvtt-mp4 and any other non-external subs) ─
         for task_key, label in self._sub_task_keys:
             if task_key not in seen:
                 seen.add(task_key)
                 tasks.append((task_key, f"[bold cyan]Sub[/bold cyan] {label}"))
- 
+
         return tasks
+
+    def _resolve_external_subtitle(self, s: Stream) -> dict | None:
+        sub_url = s.playlist_url or (s.segments[0].url if s.segments else None)
+        if not sub_url:
+            return None
+
+        ext = ext_from_url(sub_url, "")
+        segments: list[tuple[str, float]] = [(sub_url, 0.0)]
+        if not ext or not is_valid_format(ext, "subtitle"):
+            segments, ext = resolve_subtitle_segments_sync(sub_url, self.headers)
+            if not ext or not is_valid_format(ext, "subtitle"):
+                logger.info(f"Skipping external subtitle (unsupported format): {s.language} url={sub_url}")
+                s.selected = False
+                return None
+
+        entry = {
+            "url": segments[0][0],
+            "segments": [{"url": u, "duration": d} for u, d in segments],
+            "language": s.language or "und",
+            "name": s.name or "",
+            "forced": s.forced,
+            "sdh": s.is_sdh,
+            "cc": s.is_cc,
+            "default": s.default,
+            "type": ext,
+            "_selected": True,
+        }
+        logger.info(f"Subtitle -> external: {s.language}  segments={len(segments)}  url={segments[0][0]}")
+        s.selected = False
+        return entry
 
     def _promote_hls_subtitles_to_external(self) -> None:
         """Move selected HLS subtitle streams into self.external_subtitles."""
-        new_ext_subs: List[Dict] = []
-        for s in self.streams:
-            if s.type == "subtitle" and s.selected and not s.is_external and self.manifest_type == "HLS":
-                sub_url = s.playlist_url or (s.segments[0].url if s.segments else None)
-                if not sub_url:
-                    continue
+        candidates = [
+            s
+            for s in self.streams
+            if s.type == "subtitle" and s.selected and not s.is_external and self.manifest_type == "HLS"
+        ]
+        if not candidates:
+            return
 
-                ext = ext_from_url(sub_url, "")
-                if not ext or not is_valid_format(ext, "subtitle"):
-                    resolved_url, ext = resolve_subtitle_url_sync(sub_url, self.headers)
-                    if not ext or not is_valid_format(ext, "subtitle"):
-                        logger.info(f"Skipping external subtitle (unsupported format): {s.language} url={sub_url}")
-                        s.selected = False
-                        continue
-                        
-                    sub_url = resolved_url
-
-                new_ext_subs.append({
-                    "url":       sub_url,
-                    "language":  s.language or "und",
-                    "name":      s.name or "",
-                    "forced":    s.forced,
-                    "sdh":       s.is_sdh,
-                    "cc":        s.is_cc,
-                    "default":   s.default,
-                    "type":      ext,
-                    "_selected": True,
-                })
-                logger.info(f"Subtitle -> external: {s.language}  url={sub_url[:80]}")
-                s.selected = False
+        new_ext_subs: list[dict] = []
+        workers = get_subtitle_resolve_workers()
+        if workers <= 1:
+            for s in candidates:
+                entry = self._resolve_external_subtitle(s)
+                if entry:
+                    new_ext_subs.append(entry)
+        else:
+            with ThreadPoolExecutor(max_workers=min(workers, len(candidates))) as ex:
+                for entry in ex.map(self._resolve_external_subtitle, candidates):
+                    if entry:
+                        new_ext_subs.append(entry)
 
         self.external_subtitles.extend(new_ext_subs)
         if new_ext_subs:
@@ -548,11 +679,10 @@ class BaseMediaDownloader:
 
     def _register_external_track_tasks(self, bar_manager: DownloadBarManager) -> None:
         """Add progress-bar tasks for every selected external subtitle/audio track."""
-        seen_task_keys: Dict[str, int] = {}
-        for _track, _ttype in (
-            [(s, "subtitle") for s in self.external_subtitles if s.get("_selected", True)]
-            + [(a, "audio")  for a in self.external_audios    if a.get("_selected", True)]
-        ):
+        seen_task_keys: dict[str, int] = {}
+        for _track, _ttype in [(s, "subtitle") for s in self.external_subtitles if s.get("_selected", True)] + [
+            (a, "audio") for a in self.external_audios if a.get("_selected", True)
+        ]:
             _label = build_ext_track_label(_track, _ttype)
             _lang = _track.get("language", "und")
             _base_lang, _flag_suffix = normalize_sub_filename(_lang, _track)
@@ -561,25 +691,50 @@ class BaseMediaDownloader:
             seen_task_keys[_base_key] = _count + 1
             _task_key = _base_key if _count == 0 else f"{_base_key}_{_count + 1}"
             _track["_task_key"] = _task_key
-            _track["_label"]    = _label
+            _track["_label"] = _label
             bar_manager.add_external_track_task(_label, _task_key)
 
-    def _build_status(self, ext_subs: List, ext_auds: List = None) -> Dict:
-        status: Dict[str, Any] = {
+    def _build_status(self, ext_subs: list, ext_auds: list = None) -> dict:
+        status: dict[str, Any] = {
             "video": None,
             "audios": [],
             "subtitles": ext_subs or [],
             "external_subtitles": [],
             "external_audios": ext_auds or [],
             "other_tracks": list(getattr(self, "other_tracks", []) or []),
+            "other_tracks_downloaded": [],
         }
 
         for f in sorted(self.output_dir.iterdir()):
             if not f.is_file():
                 continue
 
+            # Orphaned artifact from an interrupted normalize_timestamps() pass
+            # (e.g. process killed between writing "<name>.norm.<ext>" and the
+            # rename-back). Never a real track -- skip so it can't masquerade
+            # as a bogus extra audio/video track.
+            if ".norm." in f.name.lower():
+                logger.warning(f"Skipping stray normalize artifact in output dir: {f.name}")
+                continue
+
             ext = f.suffix.lower()
             fname_l = self.filename.lower()
+
+            # ── Dolby Vision companion (_out_filename: "{filename}.dv.{ext}") ─
+            # Only its RPU is used, by build_hybrid_output() — never a real track.
+            if ext in VIDEO_EXTENSIONS and f.stem.lower() == f"{fname_l}.dv":
+                status["other_tracks_downloaded"].append(
+                    {
+                        "path": str(f),
+                        "type": "video:dv",
+                        "kind": "video",
+                        "tag": "dv",
+                        "language": "und",
+                        "name": "Dolby Vision",
+                        "size": f.stat().st_size,
+                    }
+                )
+                continue
 
             # ── video ────────────────────────────────────────────────────────
             if ext in VIDEO_EXTENSIONS and f.stem.lower() == fname_l:
@@ -591,38 +746,53 @@ class BaseMediaDownloader:
             if ext in AUDIO_EXTENSIONS and f.name.lower().startswith(fname_l):
                 if status["video"] and Path(status["video"]["path"]).name == f.name:
                     continue
-                track_name = f.stem[len(self.filename):].lstrip(".")
-                status["audios"].append({"path": str(f), "name": track_name, "size": f.stat().st_size})
+                track_name = f.stem[len(self.filename) :].lstrip(".")
+                status["audios"].append(
+                    {
+                        "path": str(f),
+                        "name": track_name,
+                        "size": f.stat().st_size,
+                        **language_variants(track_name),
+                    }
+                )
                 continue
 
-            stem_lower = f.stem.lower()   # e.g. "filename.en"
+            stem_lower = f.stem.lower()  # e.g. "filename.en"
 
             # ── wvtt-mp4 subtitles ───────────────────────────────────────────
             if ext in (".wvtt", ".mp4") and stem_lower.startswith(fname_l + "."):
                 if status["video"] and Path(status["video"]["path"]).name == f.name:
                     continue
-                lang_part = stem_lower[len(fname_l) + 1:]
-                status["subtitles"].append({
-                    "path":        str(f),
-                    "language":    lang_part,
-                    "type":        "wvtt",
-                    "size":        f.stat().st_size,
-                    "is_wvtt_mp4": True,
-                })
+                lang_part = stem_lower[len(fname_l) + 1 :]
+                status["subtitles"].append(
+                    {
+                        "path": str(f),
+                        "language": lang_part,
+                        "type": "wvtt",
+                        "size": f.stat().st_size,
+                        "is_wvtt_mp4": True,
+                        **subtitle_flags(lang_part),
+                        **language_variants(lang_part),
+                    }
+                )
                 continue
 
-            # ── plain-text DASH subtitles (vtt, ttml, srt, …) ───────────────
+            # ── plain-text DASH subtitles (vtt, ttml, srt) ───────────────
             # Naming: {filename}.{lang}.{ext}  e.g. "show.cs-cz.vtt"
             if ext in SUBTITLE_EXTENSIONS and stem_lower.startswith(fname_l + "."):
-                lang_part = stem_lower[len(fname_l) + 1:]  # e.g. "cs-cz"
-                fmt = ext.lstrip(".")                       # e.g. "vtt"
-                status["subtitles"].append({
-                    "path":     str(f),
-                    "language": lang_part,
-                    "name":     lang_part,
-                    "type":     fmt,
-                    "size":     f.stat().st_size,
-                })
+                lang_part = stem_lower[len(fname_l) + 1 :]  # e.g. "cs-cz"
+                fmt = ext.lstrip(".")  # e.g. "vtt"
+                status["subtitles"].append(
+                    {
+                        "path": str(f),
+                        "language": lang_part,
+                        "name": lang_part,
+                        "type": fmt,
+                        "size": f.stat().st_size,
+                        **subtitle_flags(lang_part),
+                        **language_variants(lang_part),
+                    }
+                )
                 continue
 
         return status

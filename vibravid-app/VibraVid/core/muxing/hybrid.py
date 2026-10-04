@@ -1,31 +1,39 @@
 # 16.04.24
 
-import re
 import asyncio
 import logging
+import re
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any
 
 from rich.console import Console
 
+from VibraVid.core.decryptor._subprocess_runner import run_with_progress
+from VibraVid.core.muxing.capture import capture_ffmpeg_real_time
+from VibraVid.core.muxing.helper._ffprobe_cache import ffprobe_cached
+from VibraVid.core.muxing.helper.audio.probe import get_video_duration
 from VibraVid.core.muxing.helper.info import Mediainfo
 from VibraVid.core.muxing.helper.video import get_media_metadata, is_mpegts_file
-from VibraVid.core.muxing.helper.audio.probe import get_video_duration
-from VibraVid.core.muxing.capture import capture_ffmpeg_real_time
 from VibraVid.core.ui.tracker import context_tracker
+from VibraVid.core.utils.language import resolve_ietf
 from VibraVid.setup import get_dovi_tool_path, get_ffmpeg_path, get_ffprobe_path, get_mkvmerge_path
-from VibraVid.core.decryptor._subprocess_runner import run_with_progress
+from VibraVid.utils import config_manager, os_manager
+from VibraVid.utils.proc import run_logged
 
 console = Console()
 
 
 logger = logging.getLogger(__name__)
+CLEANUP_TMP = config_manager.config.get_bool("DOWNLOAD", "cleanup_tmp_folder")
 
 
-def _run_command(cmd: List[str], description: str) -> bool:
-    logger.info(f'{description}: {" ".join(str(part) for part in cmd)}')
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+def _run_command(cmd: list[str], description: str) -> bool:
+    result = run_logged(
+        cmd, description, log=logger,
+        capture_output=True, text=True, check=False, encoding="utf-8", errors="replace",
+    )
     if result.returncode != 0:
         stderr = (result.stderr or "").strip()
         stdout = (result.stdout or "").strip()
@@ -39,7 +47,40 @@ def _run_command(cmd: List[str], description: str) -> bool:
     return True
 
 
-def _run_progress_command(cmd: List[str], label: str, input_path: Path, output_path: Path, accept_warnings: bool = False) -> bool:
+def _rpu_profile(dovi_tool: str, rpu_file: Path) -> int | None:
+    """Return the Dolby Vision profile of an extracted RPU (via ``dovi_tool info``), or None."""
+    try:
+        result = run_logged(
+            [dovi_tool, "info", "-i", str(rpu_file), "-s"],
+            "dovi_tool info (RPU profile)", log=logger,
+            capture_output=True, text=True, check=False, encoding="utf-8", errors="replace",
+        )
+        m = re.search(r"Profile:\s*(\d+)", result.stdout or "")
+        if m is None:
+            logger.error(f"Could not parse RPU profile from dovi_tool info output:\n{result.stdout}")
+        return int(m.group(1)) if m else None
+    except Exception as exc:
+        logger.warning(f"Could not determine RPU profile: {exc}")
+        return None
+
+
+def _dump_rpu_info(dovi_tool: str, rpu_file: Path, label: str) -> None:
+    """Debug helper: dump full dovi_tool info (non -s) for a given RPU file."""
+    try:
+        result = run_logged(
+            [dovi_tool, "info", "-i", str(rpu_file)],
+            f"dovi_tool info (dump RPU for {label})", log=logger,
+            capture_output=True, text=True, check=False, encoding="utf-8", errors="replace",
+        )
+        if result.stderr:
+            logger.info(f"dovi_tool info STDERR for {label}:\n{result.stderr}")
+    except Exception as exc:
+        logger.warning(f"Could not dump RPU info for {label}: {exc}")
+
+
+def _run_progress_command(
+    cmd: list[str], label: str, input_path: Path, output_path: Path, accept_warnings: bool = False
+) -> bool:
     result = run_with_progress(cmd, label, str(input_path), str(output_path))
     if isinstance(result, tuple):
         ok = bool(result[0])
@@ -54,45 +95,19 @@ def _run_progress_command(cmd: List[str], label: str, input_path: Path, output_p
     return bool(result)
 
 
-def _normalize_language(value: str) -> str:
-    """Return a valid IETF BCP 47 language tag, stripping any non-standard suffixes"""
-    raw = (value or "und").strip().replace("_", "-")
-    if not raw:
-        return "und"
-    
-    parts = raw.split("-")
-    result: List[str] = []
-    for i, part in enumerate(parts):
-        if i == 0:
-            if re.match(r'^[a-zA-Z]{2,8}$', part):
-                result.append(part.lower())
-            else:
-                return "und"
-            
-        elif i == 1:
-            if re.match(r'^[a-zA-Z]{2}$', part):    # region: 2 letters (US, FR, …)
-                result.append(part.upper())
-            elif re.match(r'^[0-9]{3}$', part):     # numeric region: 3 digits (419, …)
-                result.append(part)
-            
-            # else: skip non-standard subtag (sdh, cc, forced, etc.) and stop
-            break
-
-    return "-".join(result) if result else "und"
+def _track_language(track: dict[str, Any]) -> str:
+    return resolve_ietf(track.get("language") or track.get("lang") or "und")
 
 
-def _track_language(track: Dict[str, Any]) -> str:
-    return _normalize_language(track.get("language") or track.get("lang") or "und")
-
-
-def _track_name(track: Dict[str, Any], fallback: str) -> str:
+def _track_name(track: dict[str, Any], fallback: str) -> str:
     name = (track.get("name") or track.get("title") or fallback or "").strip()
     return name or fallback or "und"
 
 
-def probe_media_file(file_path: str) -> Dict[str, Any]:
+@ffprobe_cached
+def probe_media_file(file_path: str) -> dict[str, Any]:
     """Probe a media file and return rich metadata for hybrid decisions."""
-    probe: Dict[str, Any] = {}
+    probe: dict[str, Any] = {}
     if not file_path:
         return probe
 
@@ -130,7 +145,7 @@ def probe_media_file(file_path: str) -> Dict[str, Any]:
     return probe
 
 
-def _ffmpeg_annexb(cmd: List[str], input_path: Path, label: str) -> bool:
+def _ffmpeg_annexb(cmd: list[str], input_path: Path, label: str) -> bool:
     duration = get_video_duration(str(input_path))
     result = capture_ffmpeg_real_time(cmd, label, duration)
     if context_tracker.should_print:
@@ -142,9 +157,12 @@ def _to_annexb(input_path: Path, output_path: Path) -> bool:
     cmd = [
         get_ffmpeg_path(),
         "-y",
-        "-i", str(input_path),
-        "-c:v", "copy",
-        "-bsf:v", "hevc_mp4toannexb",
+        "-i",
+        str(input_path),
+        "-c:v",
+        "copy",
+        "-bsf:v",
+        "hevc_mp4toannexb",
         str(output_path),
     ]
     return _ffmpeg_annexb(cmd, input_path, "[yellow]FFMPEG [cyan]Conv annexb")
@@ -159,13 +177,16 @@ def _to_annexb_hdr10(input_path: Path, output_path: Path) -> bool:
     cmd = [
         get_ffmpeg_path(),
         "-y",
-        "-i", str(input_path),
-        "-c:v", "copy",
-        "-bsf:v", "hevc_mp4toannexb,hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9",
+        "-i",
+        str(input_path),
+        "-c:v",
+        "copy",
+        "-bsf:v",
+        "hevc_mp4toannexb,hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9",
         str(output_path),
     ]
     print("")
-    return _ffmpeg_annexb(cmd, input_path, "[yellow]FFMPEG [cyan]Conv HDR10")
+    return _ffmpeg_annexb(cmd, input_path, "[yellow]FFMPEG [cyan]Conv HDR10 \\[BT.2020 PQ]")
 
 
 def _dv_mp4_to_annexb(input_path: Path, output_path: Path) -> bool:
@@ -177,11 +198,16 @@ def _dv_mp4_to_annexb(input_path: Path, output_path: Path) -> bool:
     cmd = [
         get_ffmpeg_path(),
         "-y",
-        "-codec:v", "hevc",
-        "-i", str(input_path),
-        "-map", "0:v:0",
-        "-c:v", "copy",
-        "-bsf:v", "hevc_mp4toannexb",
+        "-codec:v",
+        "hevc",
+        "-i",
+        str(input_path),
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "copy",
+        "-bsf:v",
+        "hevc_mp4toannexb",
         str(output_path),
     ]
     return _ffmpeg_annexb(cmd, input_path, "[yellow]FFMPEG [cyan]Conv DV")
@@ -189,6 +215,7 @@ def _dv_mp4_to_annexb(input_path: Path, output_path: Path) -> bool:
 
 def _strip_enca(input_path: Path, output_path: Path) -> bool:
     """Re-mux an audio track through ffmpeg"""
+
     def _run(force_ts: bool) -> bool:
         logger.info(f"Stripping potential enca wrapper from {input_path.name} {'(forcing mpegts)' if force_ts else ''}")
         cmd = [get_ffmpeg_path(), "-y"]
@@ -243,7 +270,14 @@ def _select_hybrid_video(video_track, other_videos):
     return None
 
 
-def build_hybrid_output(video_track: Dict[str, Any], other_videos: Iterable[Dict[str, Any]], audio_tracks: List[Dict[str, Any]], subtitle_tracks: List[Dict[str, Any]], output_path: str, filename_base: str) -> Optional[str]:
+def build_hybrid_output(
+    video_track: dict[str, Any],
+    other_videos: Iterable[dict[str, Any]],
+    audio_tracks: list[dict[str, Any]],
+    subtitle_tracks: list[dict[str, Any]],
+    output_path: str,
+    filename_base: str,
+) -> str | None:
     """Build a hybrid DV + HDR10 output when the media probes match the script workflow."""
     if not video_track:
         return None
@@ -319,12 +353,44 @@ def build_hybrid_output(video_track: Dict[str, Any], other_videos: Iterable[Dict
     if not _run_command([dovi_tool, "extract-rpu", str(dv_hevc), "-o", str(rpu_file)], "dovi_tool extract-rpu"):
         return None
 
-    dovi_label = f"[cyan]Proc[/cyan] [green]{base_hevc.name}[/green] - [yellow]DoviTool[/yellow]"
+    _dump_rpu_info(dovi_tool, rpu_file, "RPU grezzo (pre-conversione)")
+
+    # The RPU must match the HDR10 base to make a valid cross-compatible file.
+    src_profile = _rpu_profile(dovi_tool, rpu_file)
+    convert_mode = {5: "3", 7: "2"}.get(src_profile) if src_profile is not None else None
+    dv_profile_label = f"DV {src_profile}" if src_profile is not None else "DV"
+    logger.debug(f"Src_profile resolved = {src_profile!r} -> convert_mode = {convert_mode!r}")
+    if src_profile is None:
+        logger.warning("profile rpu not detected, skipping conversion")
+
+    if convert_mode:
+        logger.info(f"Hybrid: DV source is profile {src_profile}; converting RPU to 8.1 (dovi_tool -m {convert_mode})")
+        conv_result = subprocess.run(
+            [dovi_tool, "-m", convert_mode, "extract-rpu", str(dv_hevc), "-o", str(rpu_file)],
+            capture_output=True, text=True, check=False, encoding="utf-8", errors="replace",
+        )
+        logger.debug(f"Src_profile resolved = {src_profile!r} -> convert_mode = {convert_mode!r}")
+        if conv_result.stdout:
+            logger.info(f"Conversion stdout:\n{conv_result.stdout}")
+        if conv_result.stderr:
+            logger.debug(f"Conversion stderr:\n{conv_result.stderr}")
+        if conv_result.returncode != 0:
+            logger.error(f"dovi_tool extract-rpu (convert to 8.1) failed: {conv_result.stderr.strip()}")
+            return None
+        dv_profile_label = "DV 8.1"
+        _dump_rpu_info(dovi_tool, rpu_file, f"RPU convertito (post -m {convert_mode})")
+
+    dovi_label = f"[cyan]Proc[/cyan] [green]{base_hevc.name}[/green] - [yellow]DoviTool[/yellow] \\[{dv_profile_label}]"
     if not _run_progress_command(
         [
-            dovi_tool, "inject-rpu", "-i", str(base_hevc),
-            "--rpu-in", str(rpu_file),
-            "-o", str(hybrid_hevc),
+            dovi_tool,
+            "inject-rpu",
+            "-i",
+            str(base_hevc),
+            "--rpu-in",
+            str(rpu_file),
+            "-o",
+            str(hybrid_hevc),
         ],
         dovi_label,
         base_hevc,
@@ -338,15 +404,24 @@ def build_hybrid_output(video_track: Dict[str, Any], other_videos: Iterable[Dict
         except OSError as exc:
             logger.warning(f"Could not remove existing hybrid output {output_file}: {exc}")
 
-    mux_cmd: List[str] = [
-        mkvmerge, "-o", str(output_file),
-        "--colour-matrix", "0:9",
-        "--colour-primaries", "0:9",
-        "--colour-transfer-characteristics", "0:16",
-        "--colour-range", "0:1",
-        "--language", "0:und",
-        "--track-name", "0:Hybrid DV+HDR10",
-        "--compression", "0:none",
+    mux_cmd: list[str] = [
+        mkvmerge,
+        "-o",
+        str(output_file),
+        "--colour-matrix",
+        "0:9",
+        "--colour-primaries",
+        "0:9",
+        "--colour-transfer-characteristics",
+        "0:16",
+        "--colour-range",
+        "0:1",
+        "--language",
+        "0:und",
+        "--track-name",
+        "0:Hybrid DV+HDR10",
+        "--compression",
+        "0:none",
         str(hybrid_hevc),
     ]
 
@@ -370,8 +445,10 @@ def build_hybrid_output(video_track: Dict[str, Any], other_videos: Iterable[Dict
 
         mux_cmd.extend(
             [
-                "--language", f"0:{_track_language(track)}",
-                "--track-name", f"0:{_track_name(track, _track_language(track))}",
+                "--language",
+                f"0:{_track_language(track)}",
+                "--track-name",
+                f"0:{_track_name(track, _track_language(track))}",
                 str(track_path),
             ]
         )
@@ -387,8 +464,10 @@ def build_hybrid_output(video_track: Dict[str, Any], other_videos: Iterable[Dict
 
         mux_cmd.extend(
             [
-                "--language", f"0:{_track_language(track)}",
-                "--track-name", f"0:{_track_name(track, _track_language(track))}",
+                "--language",
+                f"0:{_track_language(track)}",
+                "--track-name",
+                f"0:{_track_name(track, _track_language(track))}",
                 str(track_path),
             ]
         )
@@ -402,4 +481,8 @@ def build_hybrid_output(video_track: Dict[str, Any], other_videos: Iterable[Dict
         return None
 
     logger.info(f"Hybrid output created: {output_file}")
+
+    if CLEANUP_TMP:
+        os_manager.fast_rmtree(work_dir)
+
     return str(output_file)

@@ -1,0 +1,5 @@
+# file di runtime / avanzi dei download: non vanno nella repo
+debug.log
+temp_work_*/
+__pycache__/
+*.pyc

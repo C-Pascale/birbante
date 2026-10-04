@@ -1,22 +1,12 @@
 # 07.05.26
 
-"""
-ARR Service — main orchestrator replacing Core.py from VibraVidArr.
-
-Coordinates:
-  - polling sync (incremental + full reconciliation)
-  - webhook-triggered immediate sync
-  - deduplication via ArrProcessingQueue
-  - config loading from config.json
-"""
 
 import json
-from datetime import timedelta
 import logging
 import os
 import threading
 import time
-from typing import Optional
+from datetime import timedelta
 
 from django.db import close_old_connections
 from django.utils import timezone
@@ -58,7 +48,7 @@ def _load_arr_config() -> dict:
     }
 
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
+        with open(config_path, encoding="utf-8") as f:
             full_cfg = json.load(f)
         file_arr = full_cfg.get("ARR", {})
         if file_arr:
@@ -136,8 +126,8 @@ def _load_arr_config() -> dict:
 
 def _build_clients(cfg: dict):
     """Construct SonarrClient and RadarrClient from config."""
-    from .clients.sonarr_client import SonarrClient
     from .clients.radarr_client import RadarrClient
+    from .clients.sonarr_client import SonarrClient
 
     sonarr = None
     radarr = None
@@ -170,7 +160,7 @@ def _extract_provider_from_tags(client, tag_ids: list) -> str:
     return ""
 
 
-def _dedup_key(item: dict, season_num: Optional[int] = None, ep_num: Optional[int] = None) -> str:
+def _dedup_key(item: dict, season_num: int | None = None, ep_num: int | None = None) -> str:
     """Build a dedup key for an ARR item."""
     content_type = item.get("content_type", "unknown")
     arr_id = item.get("id", 0)
@@ -181,8 +171,58 @@ def _dedup_key(item: dict, season_num: Optional[int] = None, ep_num: Optional[in
         return f"sonarr_{arr_id}_s{season_num}_e{ep_num}"
 
 
-def _enqueue_if_new(item: dict, sync_source: str, season_num: Optional[int] = None,
-                    ep_num: Optional[int] = None, episode_id: Optional[int] = None) -> bool:
+def _normalize_external_id(value) -> str | None:
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    value = str(value).strip()
+    return value or None
+
+
+def _series_tmdb_id(series: dict, fallback_tmdb_id=None) -> str | None:
+    """Return a TMDB id for Sonarr data, converting TVDB via TMDB when needed."""
+    direct = _normalize_external_id(series.get("tmdbId") or fallback_tmdb_id)
+    if direct:
+        return direct
+
+    tvdb_id = _normalize_external_id(series.get("tvdbId"))
+    if not tvdb_id:
+        return None
+
+    try:
+        from VibraVid.provider.tmdb import tmdb_client
+
+        if not tmdb_client.api_key:
+            return None
+        resolved = tmdb_client.get_tmdb_id_by_external_id(tvdb_id, "tvdb_id", "tv")
+        return _normalize_external_id(resolved)
+    except Exception as exc:
+        logger.warning(f"Could not convert Sonarr tvdbId={tvdb_id} to TMDB: {exc}")
+        return None
+
+
+def _tvdb_id_for_tmdb(tmdb_id) -> str | None:
+    """Resolve Seerr's TMDB id to TVDB for Sonarr versions lacking tmdbId."""
+    normalized = _normalize_external_id(tmdb_id)
+    if not normalized:
+        return None
+    try:
+        from VibraVid.provider.tmdb import tmdb_client
+
+        if not tmdb_client.api_key:
+            return None
+        return _normalize_external_id(tmdb_client.get_external_id(int(normalized), "tv", "tvdb_id"))
+    except Exception as exc:
+        logger.warning(f"Could not resolve TVDB id for TMDB tv/{normalized}: {exc}")
+        return None
+
+
+def _enqueue_if_new(
+    item: dict,
+    sync_source: str,
+    season_num: int | None = None,
+    ep_num: int | None = None,
+    episode_id: int | None = None,
+) -> bool:
     """
     Create ArrMediaRequest + ArrProcessingQueue entries if not already present.
     Returns True if newly enqueued, False if duplicate.
@@ -191,6 +231,10 @@ def _enqueue_if_new(item: dict, sync_source: str, season_num: Optional[int] = No
     from searchapp.models import ArrMediaRequest, ArrProcessingQueue
 
     key = _dedup_key(item, season_num, ep_num)
+    if item.get("content_type") != "movie" and not item.get("tmdbId"):
+        resolved_tmdb_id = _series_tmdb_id(item)
+        if resolved_tmdb_id:
+            item["tmdbId"] = resolved_tmdb_id
 
     with _enqueue_lock:
         # Check for active (non-completed) queue entry
@@ -215,10 +259,14 @@ def _enqueue_if_new(item: dict, sync_source: str, season_num: Optional[int] = No
             return False
 
         # Re-open a previously failed/non-successful queue row for retry.
-        reusable = ArrProcessingQueue.objects.filter(
-            dedup_key=key,
-            completed_at__isnull=False,
-        ).exclude(success=True).first()
+        reusable = (
+            ArrProcessingQueue.objects.filter(
+                dedup_key=key,
+                completed_at__isnull=False,
+            )
+            .exclude(success=True)
+            .first()
+        )
         if reusable:
             reusable.completed_at = None
             reusable.started_at = None
@@ -227,7 +275,12 @@ def _enqueue_if_new(item: dict, sync_source: str, season_num: Optional[int] = No
             reusable.media_request.status = ArrMediaRequest.Status.PENDING
             reusable.media_request.sync_source = sync_source
             reusable.media_request.last_synced_at = timezone.now()
-            reusable.media_request.save(update_fields=["status", "sync_source", "last_synced_at"])
+            reusable.media_request.tmdb_id = str(item.get("tmdbId") or "") or None
+            reusable.media_request.tvdb_id = str(item.get("tvdbId") or item.get("tvdb_id") or "") or None
+            reusable.media_request.imdb_id = str(item.get("imdbId") or item.get("imdb_id") or "") or None
+            reusable.media_request.save(
+                update_fields=["status", "sync_source", "last_synced_at", "tmdb_id", "tvdb_id", "imdb_id"]
+            )
             logger.info(f"Re-enqueued for retry: {key}")
             return True
 
@@ -247,7 +300,9 @@ def _enqueue_if_new(item: dict, sync_source: str, season_num: Optional[int] = No
                     provider=item.get("provider", ""),
                     status=ArrMediaRequest.Status.PENDING,
                     sync_source=sync_source,
-                    tmdb_id=str(item.get("tmdbId", "")) or None,
+                    imdb_id=str(item.get("imdbId") or item.get("imdb_id") or "") or None,
+                    tmdb_id=str(item.get("tmdbId") or item.get("tmdb_id") or "") or None,
+                    tvdb_id=str(item.get("tvdbId") or item.get("tvdb_id") or "") or None,
                     last_synced_at=timezone.now(),
                 )
 
@@ -304,11 +359,15 @@ def _skip_pending_queue(item: dict, reason: str, season_num=None, ep_num=None) -
     from searchapp.models import ArrProcessingQueue
 
     key = _dedup_key(item, season_num, ep_num)
-    queue_entry = ArrProcessingQueue.objects.filter(
-        dedup_key=key,
-        completed_at__isnull=True,
-        started_at__isnull=True,
-    ).select_related("media_request").first()
+    queue_entry = (
+        ArrProcessingQueue.objects.filter(
+            dedup_key=key,
+            completed_at__isnull=True,
+            started_at__isnull=True,
+        )
+        .select_related("media_request")
+        .first()
+    )
     if not queue_entry:
         return False
     return _skip_pending_queue_entry(queue_entry, reason)
@@ -371,10 +430,7 @@ def _skip_unmonitored_episode(sonarr, item: dict, season: dict, episode: dict, c
         season["number"],
         episode["episodeNumber"],
     )
-    logger.info(
-        f"{context} Skipping '{item.get('title')}' S{season['number']}E{episode['episodeNumber']} "
-        "because Sonarr marks it unmonitored"
-    )
+    logger.info(f"{context} Skipping '{item.get('title')}' S{season['number']}E{episode['episodeNumber']} because Sonarr marks it unmonitored")
     return True
 
 
@@ -418,7 +474,8 @@ def _reconcile_unmonitored_pending(sonarr=None, radarr=None) -> int:
                     episodes = sonarr.get_episodes_for_series(req.arr_id)
                     episode = next(
                         (
-                            ep for ep in episodes
+                            ep
+                            for ep in episodes
                             if ep.get("seasonNumber") == req.season_number
                             and ep.get("episodeNumber") == req.episode_number
                         ),
@@ -476,22 +533,14 @@ def _targeted_sync_with_retry(
     for attempt in range(max_retries):
         count = lookup_fn()
         if count > 0:
-            logger.info(
-                f"[{source_label}] Targeted sync found {count} item(s) on attempt {attempt + 1}"
-            )
+            logger.info(f"[{source_label}] Targeted sync found {count} item(s) on attempt {attempt + 1}")
             return count
         if attempt < max_retries - 1:
-            delay = base_delay * (2 ** attempt)
-            logger.info(
-                f"[{source_label}] Target media not found, "
-                f"retrying in {delay:.0f}s (attempt {attempt + 1}/{max_retries})"
-            )
+            delay = base_delay * (2**attempt)
+            logger.info(f"[{source_label}] Target media not found, retrying in {delay:.0f}s (attempt {attempt + 1}/{max_retries})")
             time.sleep(delay)
 
-    logger.info(
-        f"[{source_label}] All {max_retries} targeted retries exhausted, "
-        f"falling back to full polling sync"
-    )
+    logger.info(f"[{source_label}] All {max_retries} targeted retries exhausted, falling back to full polling sync")
     return trigger_polling_sync(full_resync=True)
 
 
@@ -512,10 +561,12 @@ def trigger_polling_sync(full_resync: bool = False) -> int:
         return 0
 
     import searchapp.views as arr_views_mod
+
     arr_views_mod.set_max_download_slots(cfg.get("max_concurrent_downloads", 1))
 
-    from .processor_service import ArrProcessorService
     from .downloader_service import ArrDownloaderService
+    from .processor_service import ArrProcessorService
+
     _reconcile_orphaned_downloads(older_than_seconds=cfg.get("download_timeout", 7200))
     _reconcile_unmonitored_pending(sonarr=sonarr, radarr=radarr)
 
@@ -560,7 +611,8 @@ def trigger_polling_sync(full_resync: bool = False) -> int:
                     if _skip_unmonitored_episode(sonarr, item, season, episode, "[polling]"):
                         continue
                     if _enqueue_if_new(
-                        item, "polling",
+                        item,
+                        "polling",
                         season_num=season["number"],
                         ep_num=episode["episodeNumber"],
                         episode_id=episode["id"],
@@ -585,7 +637,7 @@ def trigger_polling_sync(full_resync: bool = False) -> int:
     return enqueued
 
 
-def _reconcile_orphaned_downloads(older_than_seconds: Optional[int] = None) -> int:
+def _reconcile_orphaned_downloads(older_than_seconds: int | None = None) -> int:
     """
     Recover queue rows stuck in 'Downloading' (started but never completed).
 
@@ -656,11 +708,13 @@ def trigger_webhook_sync(event_data: dict) -> int:
     _reconcile_unmonitored_pending(sonarr=sonarr, radarr=radarr)
 
     import searchapp.views as arr_views_mod
+
     arr_views_mod.set_max_download_slots(cfg.get("max_concurrent_downloads", 1))
 
     # Parse the webhook payload - handle both Seerr and Sonarr formats
     media = event_data.get("media", {})
     series = event_data.get("series", {})
+    tvdb_id = None
 
     if media:
         # Seerr/Overseerr payload format
@@ -671,12 +725,10 @@ def trigger_webhook_sync(event_data: dict) -> int:
     elif series:
         # Sonarr SeriesAdd payload format
         media_type = "tv"  # Sonarr series events are always TV
-        tmdb_id = series.get("tmdbId") or series.get("tvdbId")
+        tmdb_id = _series_tmdb_id(series)
+        tvdb_id = _normalize_external_id(series.get("tvdbId"))
         media_title = series.get("title", "")
         logger.info("[trigger_webhook_sync] Detected Sonarr payload format (SeriesAdd)")
-        # Sonarr passes tmdbId as int, ensure string comparison works
-        if tmdb_id is not None:
-            tmdb_id = str(tmdb_id)
     else:
         logger.warning("[trigger_webhook_sync] Unknown payload format - no 'media' or 'series' key")
         return trigger_polling_sync()
@@ -684,7 +736,7 @@ def trigger_webhook_sync(event_data: dict) -> int:
     logger.info(f"[trigger_webhook_sync] media_type={media_type}, tmdbId={tmdb_id}")
     logger.info(f"[trigger_webhook_sync] media title: {media_title}")
 
-    if not tmdb_id:
+    if not tmdb_id and not (media_type == "tv" and series.get("id")):
         logger.warning("[trigger_webhook_sync] Webhook payload missing tmdbId, falling back to full polling sync")
         return trigger_polling_sync()
 
@@ -735,6 +787,7 @@ def trigger_webhook_sync(event_data: dict) -> int:
             "path": matched.get("path", ""),
             "tags": matched.get("tags", []),
             "tmdbId": matched.get("tmdbId"),
+            "imdbId": matched.get("imdbId"),
             "monitored": matched.get("monitored", True),
             "provider": provider,
         }
@@ -777,7 +830,7 @@ def trigger_webhook_sync(event_data: dict) -> int:
                         logger.info(f"[trigger_webhook_sync] Found series by id: '{matched.get('title')}'")
                         break
                 except Exception as exc:
-                    logger.warning(f"[trigger_webhook_sync] Attempt {attempt+1}/3: Failed to get series by id {series_id}: {exc}")
+                    logger.warning(f"[trigger_webhook_sync] Attempt {attempt + 1}/3: Failed to get series by id {series_id}: {exc}")
 
                 if attempt < 2:
                     delay = 5 * (attempt + 1)
@@ -787,10 +840,16 @@ def trigger_webhook_sync(event_data: dict) -> int:
             if not matched:
                 logger.warning(f"[trigger_webhook_sync] Series id={series_id} not found after retries, trying by tmdbId/tvdbId...")
 
-        # Search by tmdbId or tvdbId (for Seerr payloads or fallback)
+        # Search each external-id namespace independently. Seerr gives us a
+        # TMDB id; older Sonarr payloads may expose only TVDB.
         if not matched:
+            target_tmdb = _normalize_external_id(tmdb_id)
+            target_tvdb = tvdb_id or _tvdb_id_for_tmdb(target_tmdb)
+            identity_conflict = False
             try:
-                logger.info(f"[trigger_webhook_sync] Searching for tmdbId={tmdb_id} in Sonarr series list...")
+                logger.info(
+                    f"[trigger_webhook_sync] Searching Sonarr for tmdbId={target_tmdb}, tvdbId={target_tvdb}..."
+                )
                 series_list = sonarr.get_series()
                 logger.info(f"[trigger_webhook_sync] Got {len(series_list)} series from Sonarr")
             except Exception as exc:
@@ -800,18 +859,31 @@ def trigger_webhook_sync(event_data: dict) -> int:
             # Try multiple times as Sonarr might still be processing
             for attempt in range(3):
                 for s in series_list:
-                    s_tmdb = str(s.get("tmdbId") or "")
-                    s_tvdb = str(s.get("tvdbId") or "")
-                    if s_tmdb == str(tmdb_id) or s_tvdb == str(tmdb_id):
+                    s_tmdb = _normalize_external_id(s.get("tmdbId"))
+                    s_tvdb = _normalize_external_id(s.get("tvdbId"))
+                    tmdb_match = bool(target_tmdb and s_tmdb == target_tmdb)
+                    tvdb_match = bool(target_tvdb and s_tvdb == target_tvdb)
+                    if tvdb_match and target_tmdb and s_tmdb and s_tmdb != target_tmdb:
+                        identity_conflict = True
+                        logger.warning(
+                            f"[trigger_webhook_sync] Skipping '{s.get('title')}' because its Sonarr "
+                            f"tmdbId={s_tmdb} conflicts with requested tmdbId={target_tmdb}, "
+                            f"despite matching tvdbId={target_tvdb}"
+                        )
+                        continue
+                    if tmdb_match or tvdb_match:
                         matched = s
-                        logger.info(f"[trigger_webhook_sync] Found series by tmdbId/tvdbId: '{s.get('title')}'")
+                        logger.info(
+                            f"[trigger_webhook_sync] Found series by "
+                            f"{'tmdbId' if tmdb_match else 'tvdbId'}: '{s.get('title')}'"
+                        )
                         break
 
                 if matched:
                     break
 
                 if attempt < 2:
-                    logger.info(f"[trigger_webhook_sync] Series not found, retrying in {5*(attempt+1)}s... (attempt {attempt+1}/3)")
+                    logger.info(f"[trigger_webhook_sync] Series not found, retrying in {5 * (attempt + 1)}s... (attempt {attempt + 1}/3)")
                     time.sleep(5 * (attempt + 1))
                     # Refresh series list on retry
                     try:
@@ -820,15 +892,26 @@ def trigger_webhook_sync(event_data: dict) -> int:
                         pass
 
             if not matched:
-                logger.warning(f"[trigger_webhook_sync] TV tmdbId={tmdb_id} not found in Sonarr after retries, falling back to full sync")
+                if identity_conflict:
+                    logger.error(
+                        f"[trigger_webhook_sync] Sonarr external IDs conflict with requested TMDB tv/{target_tmdb}; "
+                        "refusing full-polling fallback"
+                    )
+                    return -1
+                logger.warning(
+                    f"[trigger_webhook_sync] TV tmdbId={target_tmdb}/tvdbId={target_tvdb} "
+                    "not found in Sonarr after retries, falling back to full sync"
+                )
                 return trigger_polling_sync()
 
         logger.info(f"[trigger_webhook_sync] Found series in Sonarr: {matched.get('title')} (id={matched.get('id')})")
 
         # Apply tag filtering via ArrProcessorService
         from .processor_service import ArrProcessorService
+
         processor = ArrProcessorService(
-            sonarr=sonarr, radarr=radarr,
+            sonarr=sonarr,
+            radarr=radarr,
             tags_mode=cfg.get("tags_mode", "BLACKLIST"),
             active_tag_ids=cfg.get("active_tag_ids", []),
         )
@@ -841,7 +924,9 @@ def trigger_webhook_sync(event_data: dict) -> int:
             "year": matched.get("year"),
             "path": matched.get("path", ""),
             "tags": matched.get("tags", []),
-            "tmdbId": matched.get("tmdbId"),
+            "tmdbId": _series_tmdb_id(matched, fallback_tmdb_id=tmdb_id),
+            "tvdbId": matched.get("tvdbId"),
+            "imdbId": matched.get("imdbId"),
             "monitored": matched.get("monitored", True),
             "provider": _extract_provider_from_tags(sonarr, matched.get("tags", [])),
         }
@@ -879,13 +964,15 @@ def trigger_webhook_sync(event_data: dict) -> int:
                 continue
             if s_num not in seasons_dict:
                 seasons_dict[s_num] = {"number": s_num, "episodes": []}
-            seasons_dict[s_num]["episodes"].append({
-                "id": ep["id"],
-                "title": ep.get("title", ""),
-                "seasonNumber": s_num,
-                "episodeNumber": ep["episodeNumber"],
-                "monitored": ep.get("monitored", True),
-            })
+            seasons_dict[s_num]["episodes"].append(
+                {
+                    "id": ep["id"],
+                    "title": ep.get("title", ""),
+                    "seasonNumber": s_num,
+                    "episodeNumber": ep["episodeNumber"],
+                    "monitored": ep.get("monitored", True),
+                }
+            )
 
         serie_item["seasons"] = list(seasons_dict.values())
 
@@ -897,7 +984,8 @@ def trigger_webhook_sync(event_data: dict) -> int:
                 if _skip_unmonitored_episode(sonarr, serie_item, season, episode, "[trigger_webhook_sync]"):
                     continue
                 if _enqueue_if_new(
-                    serie_item, "webhook",
+                    serie_item,
+                    "webhook",
                     season_num=season["number"],
                     ep_num=episode["episodeNumber"],
                     episode_id=episode["id"],
@@ -909,14 +997,14 @@ def trigger_webhook_sync(event_data: dict) -> int:
                         if downloader._process_serie(ep_item):
                             _mark_completed(serie_item, season["number"], episode["episodeNumber"])
                         else:
-                            _mark_failed(serie_item, downloader.last_error or "download_failed",
-                                         season["number"], episode["episodeNumber"])
+                            _mark_failed(
+                                serie_item,
+                                downloader.last_error or "download_failed",
+                                season["number"],
+                                episode["episodeNumber"],
+                            )
                     except Exception as exc:
-                        logger.error(
-                            f"[trigger_webhook_sync] Download failed for '{serie_item.get('title')}' "
-                            f"S{season['number']}E{episode['episodeNumber']}: {exc}",
-                            exc_info=True
-                        )
+                        logger.error(f"[trigger_webhook_sync] Download failed for '{serie_item.get('title')}' S{season['number']}E{episode['episodeNumber']}: {exc}", exc_info=True,)
                         _mark_failed(serie_item, str(exc), season["number"], episode["episodeNumber"])
 
         logger.info(f"[trigger_webhook_sync] Series '{matched['title']}' processed: {local_enqueued} episodes enqueued")
@@ -950,6 +1038,7 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
     _reconcile_unmonitored_pending(sonarr=sonarr, radarr=None)
 
     import searchapp.views as arr_views_mod
+
     arr_views_mod.set_max_download_slots(cfg.get("max_concurrent_downloads", 1))
 
     series_data = event_data.get("series", {})
@@ -980,7 +1069,9 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
         "year": series.get("year"),
         "path": series.get("path", ""),
         "tags": series.get("tags", []),
-        "tmdbId": series.get("tmdbId"),
+        "tmdbId": _series_tmdb_id(series, fallback_tmdb_id=series_data.get("tmdbId")),
+        "tvdbId": series.get("tvdbId"),
+        "imdbId": series.get("imdbId"),
         "monitored": series.get("monitored", True),
         "provider": _extract_provider_from_tags(sonarr, series.get("tags", [])),
     }
@@ -991,8 +1082,10 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
 
     # Apply tag filtering
     from .processor_service import ArrProcessorService
+
     processor = ArrProcessorService(
-        sonarr=sonarr, radarr=None,
+        sonarr=sonarr,
+        radarr=None,
         tags_mode=cfg.get("tags_mode", "BLACKLIST"),
         active_tag_ids=cfg.get("active_tag_ids", []),
     )
@@ -1005,6 +1098,7 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
     if event_type == "seriesadd":
         logger.info(f"[Sonarr WH] SeriesAdd event — getting episodes for '{serie['title']}'")
         from .downloader_service import ArrDownloaderService
+
         downloader = ArrDownloaderService(sonarr, None)
 
         # Get all episodes for this series directly from Sonarr
@@ -1016,10 +1110,7 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
             return trigger_polling_sync(full_resync=True)
 
         # Filter: monitored episodes without files
-        missing_eps = [
-            e for e in episodes
-            if e.get("monitored") and not e.get("hasFile")
-        ]
+        missing_eps = [e for e in episodes if e.get("monitored") and not e.get("hasFile")]
 
         if not missing_eps:
             logger.info(f"[Sonarr WH] Series '{serie['title']}' has no monitored episodes without files")
@@ -1035,13 +1126,15 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
                 continue
             if s_num not in seasons_dict:
                 seasons_dict[s_num] = {"number": s_num, "episodes": []}
-            seasons_dict[s_num]["episodes"].append({
-                "id": ep["id"],
-                "title": ep.get("title", ""),
-                "seasonNumber": s_num,
-                "episodeNumber": ep["episodeNumber"],
-                "monitored": ep.get("monitored", True),
-            })
+            seasons_dict[s_num]["episodes"].append(
+                {
+                    "id": ep["id"],
+                    "title": ep.get("title", ""),
+                    "seasonNumber": s_num,
+                    "episodeNumber": ep["episodeNumber"],
+                    "monitored": ep.get("monitored", True),
+                }
+            )
 
         serie["seasons"] = list(seasons_dict.values())
 
@@ -1052,7 +1145,8 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
                 if _skip_unmonitored_episode(sonarr, serie, season, episode, "[Sonarr WH]"):
                     continue
                 if _enqueue_if_new(
-                    serie, "webhook",
+                    serie,
+                    "webhook",
                     season_num=season["number"],
                     ep_num=episode["episodeNumber"],
                     episode_id=episode["id"],
@@ -1064,13 +1158,14 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
                         if downloader._process_serie(ep_item):
                             _mark_completed(serie, season["number"], episode["episodeNumber"])
                         else:
-                            _mark_failed(serie, downloader.last_error or "download_failed",
-                                         season["number"], episode["episodeNumber"])
+                            _mark_failed(
+                                serie,
+                                downloader.last_error or "download_failed",
+                                season["number"],
+                                episode["episodeNumber"],
+                            )
                     except Exception as exc:
-                        logger.error(
-                            f"[Sonarr WH] Download failed S{season['number']}E{episode['episodeNumber']}: {exc}",
-                            exc_info=True
-                        )
+                        logger.error(f"[Sonarr WH] Download failed S{season['number']}E{episode['episodeNumber']}: {exc}", exc_info=True)
                         _mark_failed(serie, str(exc), season["number"], episode["episodeNumber"])
 
         logger.info(f"[Sonarr WH] Completed: {enqueued} episodes enqueued for '{serie['title']}'")
@@ -1090,18 +1185,21 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
             continue
         if s_num not in seasons_dict:
             seasons_dict[s_num] = {"number": s_num, "episodes": []}
-        seasons_dict[s_num]["episodes"].append({
-            "id": ep.get("id"),
-            "title": ep.get("title", ""),
-            "seasonNumber": s_num,
-            "episodeNumber": ep.get("episodeNumber"),
-            "monitored": ep.get("monitored", True),
-        })
+        seasons_dict[s_num]["episodes"].append(
+            {
+                "id": ep.get("id"),
+                "title": ep.get("title", ""),
+                "seasonNumber": s_num,
+                "episodeNumber": ep.get("episodeNumber"),
+                "monitored": ep.get("monitored", True),
+            }
+        )
 
     serie["seasons"] = list(seasons_dict.values())
 
     # Process episodes
     from .downloader_service import ArrDownloaderService
+
     downloader = ArrDownloaderService(sonarr, None)
     enqueued = 0
     for season in serie.get("seasons", []):
@@ -1110,7 +1208,8 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
             if _skip_unmonitored_episode(sonarr, serie, season, episode, "[Sonarr WH]"):
                 continue
             if _enqueue_if_new(
-                serie, "webhook",
+                serie,
+                "webhook",
                 season_num=season["number"],
                 ep_num=episode["episodeNumber"],
                 episode_id=episode.get("id"),
@@ -1121,8 +1220,12 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
                     if downloader._process_serie(ep_item):
                         _mark_completed(serie, season["number"], episode["episodeNumber"])
                     else:
-                        _mark_failed(serie, downloader.last_error or "download_failed",
-                                     season["number"], episode["episodeNumber"])
+                        _mark_failed(
+                            serie,
+                            downloader.last_error or "download_failed",
+                            season["number"],
+                            episode["episodeNumber"],
+                        )
                 except Exception as exc:
                     logger.error(f"[Sonarr WH] Download failed S{season['number']}E{episode['episodeNumber']}: {exc}")
                     _mark_failed(serie, str(exc), season["number"], episode["episodeNumber"])
@@ -1152,6 +1255,7 @@ def trigger_radarr_webhook_sync(event_data: dict) -> int:
     _reconcile_unmonitored_pending(sonarr=None, radarr=radarr)
 
     import searchapp.views as arr_views_mod
+
     arr_views_mod.set_max_download_slots(cfg.get("max_concurrent_downloads", 1))
 
     movie_data = event_data.get("movie", {})
@@ -1183,6 +1287,7 @@ def trigger_radarr_webhook_sync(event_data: dict) -> int:
         "path": movie.get("path", ""),
         "tags": movie.get("tags", []),
         "tmdbId": movie.get("tmdbId"),
+        "imdbId": movie.get("imdbId"),
         "monitored": movie.get("monitored", True),
         "provider": _extract_provider_from_tags(radarr, movie.get("tags", [])),
     }
@@ -1192,8 +1297,10 @@ def trigger_radarr_webhook_sync(event_data: dict) -> int:
 
     # Apply tag filtering
     from .processor_service import ArrProcessorService
+
     processor = ArrProcessorService(
-        sonarr=None, radarr=radarr,
+        sonarr=None,
+        radarr=radarr,
         tags_mode=cfg.get("tags_mode", "BLACKLIST"),
         active_tag_ids=cfg.get("active_tag_ids", []),
     )
@@ -1208,6 +1315,7 @@ def trigger_radarr_webhook_sync(event_data: dict) -> int:
         return -1
 
     from .downloader_service import ArrDownloaderService
+
     downloader = ArrDownloaderService(None, radarr)
     try:
         _mark_downloading(movie_item)

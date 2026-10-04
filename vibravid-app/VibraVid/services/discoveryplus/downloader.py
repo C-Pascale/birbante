@@ -1,28 +1,31 @@
 # 22.12.25
 
-import os
 import logging
+import os
 from datetime import datetime
 
 from rich.console import Console
 from rich.prompt import Prompt
 
-from VibraVid.utils import os_manager, config_manager, start_message
-from VibraVid.services._base import site_constants, Entries, movie_folder, series_folder
-from VibraVid.services._base.tv_display_manager import map_episode_path, map_movie_path
-from VibraVid.services._base.tv_download_manager import process_season_selection, process_episode_download
-
 from VibraVid.core.downloader import DASH_Downloader
 from VibraVid.core.drm.system import DRMType
+from VibraVid.services._base import Entries, movie_folder, series_folder, site_constants
+from VibraVid.services._base.tv_display_manager import map_episode_path, map_movie_path
+from VibraVid.services._base.tv_download_manager import process_episode_download, process_season_selection
+from VibraVid.utils import config_manager, os_manager, start_message
 
 from .client import get_client
-from .scrapper import GetSerieInfo, GetStandaloneInfo, GetLiveInfo
-
+from .scrapper import GetLiveInfo, GetSerieInfo, GetStandaloneInfo
 
 msg = Prompt()
 console = Console()
 logger = logging.getLogger(__name__)
 extension_output = config_manager.config.get("PROCESS", "extension")
+
+
+def _drm_preference(playback_info: dict) -> str:
+    """Get the preferred DRM type based on the playback info."""
+    return DRMType.WIDEVINE if playback_info.get("drm_type") == "widevine" else DRMType.PLAYREADY
 
 
 def _compute_event_duration(scrape_content) -> float | None:
@@ -49,10 +52,10 @@ def download_live(select_title: Entries):
     Downloads a live event using the provided Entries information.
     """
     start_message()
-    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} → [cyan]{select_title.name} [magenta](LIVE)\n")
+    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} -> [cyan]{select_title.name} [magenta](LIVE)\n")
 
     scrape_content = GetLiveInfo(select_title.id)
-    edit_id = scrape_content.get_edit_id()
+    edit_id = getattr(select_title, "edit_id", None) or scrape_content.get_edit_id()
 
     if not edit_id:
         console.print(f"[red]Error: Could not get edit ID for live event {select_title.name}")
@@ -66,17 +69,17 @@ def download_live(select_title: Entries):
     client = get_client()
     playback_info = client.get_playback_info(edit_id)
     event_duration = _compute_event_duration(scrape_content)
-    
+
     if event_duration:
         h, m = divmod(int(event_duration) // 60, 60)
         console.print(f"[cyan]Scheduled event duration: [green]{h:02d}:{m:02d}[/green] — recording will stop at the scheduled end")
 
     return DASH_Downloader(
-        mpd_url=playback_info['manifest'],
-        license_url=playback_info['license'],
-        license_headers=playback_info.get('license_headers', {}),
+        mpd_url=playback_info["manifest"],
+        license_url=playback_info["license"],
+        license_headers=playback_info.get("license_headers", {}),
         output_path=os.path.join(live_path, live_name),
-        drm_preference=DRMType.PLAYREADY,
+        drm_preference=_drm_preference(playback_info),
         max_time=event_duration,
     ).start()
 
@@ -86,31 +89,32 @@ def download_film(select_title: Entries):
     Downloads a film using the provided Entries information.
     """
     start_message()
-    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} → [cyan]{select_title.name} \n")
-    
-    # Get standalone content info
-    scrape_content = GetStandaloneInfo(select_title.id)
-    edit_id = scrape_content.get_edit_id()
-    
+    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} -> [cyan]{select_title.name} \n")
+
+    edit_id = getattr(select_title, "edit_id", None)
+    if not edit_id:
+        scrape_content = GetStandaloneInfo(select_title.id)
+        edit_id = scrape_content.get_edit_id()
+
     if not edit_id:
         console.print(f"[red]Error: Could not get edit ID for {select_title.name}")
         return False
-    
+
     # Define output path
     path_components, filename = map_movie_path(select_title.name, select_title.year)
     movie_path = os_manager.get_sanitize_path(movie_folder(*path_components))
     movie_name = f"{filename}.{extension_output}"
-    
+
     # Get playback info
     client = get_client()
     playback_info = client.get_playback_info(edit_id)
-    
+
     return DASH_Downloader(
-        mpd_url=playback_info['manifest'],
-        license_url=playback_info['license'],
-        license_headers=playback_info.get('license_headers', {}),
+        mpd_url=playback_info["manifest"],
+        license_url=playback_info["license"],
+        license_headers=playback_info.get("license_headers", {}),
         output_path=os.path.join(movie_path, movie_name),
-        drm_preference=DRMType.PLAYREADY
+        drm_preference=_drm_preference(playback_info),
     ).start()
 
 
@@ -120,10 +124,16 @@ def download_episode(obj_episode, index_season_selected, index_episode_selected,
     """
     start_message()
     client = get_client()
-    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} → [cyan]{scrape_serie.series_name} [white]\\ [magenta]{obj_episode.name} ([cyan]S{index_season_selected}E{index_episode_selected}) \n")
+    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} -> [cyan]{scrape_serie.series_name} [white]\\ [magenta]{obj_episode.name} ([cyan]S{index_season_selected}E{index_episode_selected}) \n")
 
     # Define output path
-    path_components, filename = map_episode_path(scrape_serie.series_name,getattr(scrape_serie, 'year', None), index_season_selected, index_episode_selected, obj_episode.name)
+    path_components, filename = map_episode_path(
+        scrape_serie.series_name,
+        getattr(scrape_serie, "year", None),
+        index_season_selected,
+        index_episode_selected,
+        obj_episode.name,
+    )
     episode_path = os_manager.get_sanitize_path(series_folder(*path_components))
     episode_name = f"{filename}.{extension_output}"
 
@@ -131,23 +141,19 @@ def download_episode(obj_episode, index_season_selected, index_episode_selected,
     playback_info = client.get_playback_info(obj_episode.id)
 
     return DASH_Downloader(
-        mpd_url=playback_info['manifest'],
-        license_url=playback_info['license'],
-        license_headers=playback_info.get('license_headers', {}),
+        mpd_url=playback_info["manifest"],
+        license_url=playback_info["license"],
+        license_headers=playback_info.get("license_headers", {}),
         output_path=os.path.join(episode_path, episode_name),
-        drm_preference=DRMType.PLAYREADY
+        drm_preference=_drm_preference(playback_info),
     ).start()
 
 
-def download_series(select_season: Entries, season_selection: str = None, episode_selection: str = None, scrape_serie=None) -> None:
+def download_series(
+    select_season: Entries, season_selection: str = None, episode_selection: str = None, scrape_serie=None
+) -> None:
     """
     Handle downloading a complete series
-    
-    Parameters:
-        select_season (Entries): Series metadata from search
-        season_selection (str, optional): Pre-defined season selection
-        episode_selection (str, optional): Pre-defined episode selection
-        scrape_serie (Any, optional): Pre-existing scraper instance to avoid recreation
     """
     start_message()
     if not scrape_serie:
@@ -157,6 +163,7 @@ def download_series(select_season: Entries, season_selection: str = None, episod
 
     def download_episode_callback(season_number: int, download_all: bool, episode_selection: str = None):
         """Callback to handle episode downloads for a specific season"""
+
         def download_video_callback(obj_episode, season_idx, episode_idx):
             return download_episode(obj_episode, season_idx, episode_idx, scrape_serie)
 
@@ -165,7 +172,7 @@ def download_series(select_season: Entries, season_selection: str = None, episod
             scrape_serie=scrape_serie,
             download_video_callback=download_video_callback,
             download_all=download_all,
-            episode_selection=episode_selection
+            episode_selection=episode_selection,
         )
 
     process_season_selection(
@@ -173,5 +180,5 @@ def download_series(select_season: Entries, season_selection: str = None, episod
         seasons_count=seasons_count,
         season_selection=season_selection,
         episode_selection=episode_selection,
-        download_episode_callback=download_episode_callback
+        download_episode_callback=download_episode_callback,
     )

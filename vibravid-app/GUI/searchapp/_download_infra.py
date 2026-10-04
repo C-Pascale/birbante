@@ -1,17 +1,19 @@
 # 09.06.26
 
+import atexit
+import concurrent.futures
+import logging
 import os
 import re
-import time
 import signal
-import atexit
 import threading
-import concurrent.futures
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any
 
-from VibraVid.core.ui.tracker import download_tracker
 from VibraVid.cli.run import execute_hooks
+from VibraVid.core.ui.tracker import download_tracker
 
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "download_executor",
@@ -24,12 +26,13 @@ __all__ = [
     "_add_scheduled_download",
     "_remove_scheduled_download",
     "_cancel_scheduled_download",
+    "_remove_queued_download",
+    "_clear_queued_downloads",
     "_is_scheduled_cancelled",
     "_extract_series_base_title",
     "_same_series",
     "_get_scheduled_downloads",
     "_enrich_active_downloads_with_series",
-    "_prune_scheduled_downloads",
     "shutdown_downloads",
     "_submit_download_task",
     "signal_handler",
@@ -37,11 +40,11 @@ __all__ = [
 
 
 download_executor = concurrent.futures.ThreadPoolExecutor(max_workers=10, thread_name_prefix="DownloadWorker")
-scheduled_downloads: Dict[str, Dict[str, Any]] = {}
+scheduled_downloads: dict[str, dict[str, Any]] = {}
 scheduled_downloads_lock = threading.Lock()
 cancelled_scheduled_downloads: set[str] = set()
 
-# ── Download concurrency limiter 
+# ── Download concurrency limiter
 _download_slot_cond = threading.Condition()
 _active_downloads = 0
 _max_download_slots = 1
@@ -69,7 +72,11 @@ def _release_download_slot() -> None:
         _download_slot_cond.notify()
 
 
-def _add_scheduled_download(download_id: str, title: str, site: str, media_type: str = "Film", season: str = None, episodes: str = None) -> None:
+def _add_scheduled_download(
+    download_id: str, title: str, site: str, media_type: str = "Film", season: str = None, episodes: str = None,
+    poster: str = None, planned_episodes: list[int] | None = None,
+    stop_scope: str = "download", batch_id: str | None = None,
+) -> None:
     with scheduled_downloads_lock:
         scheduled_downloads[download_id] = {
             "id": download_id,
@@ -78,6 +85,10 @@ def _add_scheduled_download(download_id: str, title: str, site: str, media_type:
             "type": media_type,
             "season": season,
             "episodes": episodes,
+            "poster": poster,
+            "planned_episodes": planned_episodes,
+            "stop_scope": stop_scope,
+            "batch_id": batch_id,
             "scheduled_at": time.time(),
         }
         cancelled_scheduled_downloads.discard(download_id)
@@ -93,6 +104,37 @@ def _cancel_scheduled_download(download_id: str) -> None:
     with scheduled_downloads_lock:
         cancelled_scheduled_downloads.add(download_id)
         scheduled_downloads.pop(download_id, None)
+
+
+def _remove_queued_download(download_id: str, active_ids: set[str] | None = None) -> bool:
+    """Cancel one scheduled download only if it has not started."""
+    active_ids = active_ids or set()
+    if not download_id or download_id in active_ids:
+        return False
+
+    with scheduled_downloads_lock:
+        if download_id not in scheduled_downloads:
+            return False
+        cancelled_scheduled_downloads.add(download_id)
+        scheduled_downloads.pop(download_id, None)
+        return True
+
+
+def _clear_queued_downloads(active_ids: set[str] | None = None) -> list[str]:
+    """Cancel all scheduled downloads that have not started."""
+    active_ids = active_ids or set()
+
+    with scheduled_downloads_lock:
+        queued_ids = [
+            download_id
+            for download_id in scheduled_downloads
+            if download_id not in active_ids
+        ]
+        for download_id in queued_ids:
+            cancelled_scheduled_downloads.add(download_id)
+            scheduled_downloads.pop(download_id, None)
+
+    return queued_ids
 
 
 def _is_scheduled_cancelled(download_id: str) -> bool:
@@ -116,24 +158,47 @@ def _same_series(title: str, series_base: str) -> bool:
     return _extract_series_base_title(title).casefold() == series_base.casefold()
 
 
-def _get_scheduled_downloads(exclude_ids: Optional[set] = None) -> List[Dict[str, Any]]:
+def _get_scheduled_downloads(exclude_ids: set | None = None) -> list[dict[str, Any]]:
     exclude_ids = exclude_ids or set()
+    progress = {}
+    for item in download_tracker.get_history() + download_tracker.get_active_downloads():
+        episode = item.get("episode")
+        if isinstance(episode, int):
+            progress[item.get("id")] = max(progress.get(item.get("id"), 0), episode)
     with scheduled_downloads_lock:
-        return sorted(
-            (item for item in scheduled_downloads.values() if item.get("id") not in exclude_ids),
-            key=lambda item: item.get("scheduled_at", 0),
-        )
+        # Keep progress independent from the user-clearable, bounded history.
+        for item in scheduled_downloads.values():
+            item["last_episode"] = max(item.get("last_episode", 0), progress.get(item["id"], 0))
+        scheduled = sorted((dict(item) for item in scheduled_downloads.values()),
+                           key=lambda item: item.get("scheduled_at", 0))
+    rows = []
+    for item in scheduled:
+        planned = item.pop("planned_episodes", None)
+        if planned:
+            for episode in planned:
+                if episode <= item.get("last_episode", 0):
+                    continue
+                rows.append({**item, "id": f"{item['id']}:E{episode}",
+                             "parent_id": item["id"], "episodes": str(episode),
+                             "title": f"{_extract_series_base_title(item['title'])} - S{item['season']} E{episode}"})
+        elif item["id"] not in exclude_ids:
+            rows.append(item)
+    return rows
 
 
-def _enrich_active_downloads_with_series(active_downloads: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _enrich_active_downloads_with_series(active_downloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Attach series_name for active TV downloads so GUI can show the parent series."""
     with scheduled_downloads_lock:
         scheduled_by_id = {k: dict(v) for k, v in scheduled_downloads.items()}
 
-    enriched: List[Dict[str, Any]] = []
+    enriched: list[dict[str, Any]] = []
     for item in active_downloads:
         row = dict(item)
         media_type = str(row.get("type") or "").lower()
+        scheduled_info = scheduled_by_id.get(row.get("id"), {})
+        row["stop_scope"] = scheduled_info.get("stop_scope") or (
+            "episode" if media_type in {"serie", "tv", "series", "anime"} else "download"
+        )
 
         if media_type in {"serie", "tv", "series", "anime"}:
             series_name = ""
@@ -158,31 +223,10 @@ def _enrich_active_downloads_with_series(active_downloads: List[Dict[str, Any]])
     return enriched
 
 
-def _prune_scheduled_downloads(_active_downloads: List[Dict[str, Any]], history: List[Dict[str, Any]]) -> None:
-    history_ids = {item.get("id") for item in history if item.get("id")}
-    now = time.time()
-    max_age_seconds = 6 * 60 * 60
-
-    with scheduled_downloads_lock:
-        to_remove = []
-        for download_id, item in scheduled_downloads.items():
-
-            # Keep entries visible while not completed; remove only once they
-            # reach history (completed/failed/cancelled) or become stale.
-            if download_id in history_ids:
-                to_remove.append(download_id)
-                continue
-            if now - float(item.get("scheduled_at", now)) > max_age_seconds:
-                to_remove.append(download_id)
-
-        for download_id in to_remove:
-            scheduled_downloads.pop(download_id, None)
-            cancelled_scheduled_downloads.discard(download_id)
-
-
 def shutdown_downloads():
-    """Shutdown downloads and kill processes on exit."""
-    print("Shutting down downloads...")
+    """Shutdown the download executor and clear scheduled downloads."""
+    logging.disable(logging.CRITICAL)
+
     with scheduled_downloads_lock:
         scheduled_downloads.clear()
         cancelled_scheduled_downloads.clear()
@@ -201,7 +245,7 @@ def _submit_download_task(fn):
             download_executor = concurrent.futures.ThreadPoolExecutor(max_workers=10, thread_name_prefix="DownloadWorker")
             return download_executor.submit(fn)
         except Exception as exc:
-            print(f"[Error] Could not recreate download executor: {exc}")
+            logger.exception("Could not recreate download executor: %s", exc)
             raise
 
 
@@ -214,10 +258,12 @@ def signal_handler(signum, frame):
     shutdown_thread = threading.Thread(target=shutdown_downloads, daemon=True)
     shutdown_thread.start()
 
-    print("Running post-run hooks...")
-    execute_hooks('post_run')
+    logger.info("Running post-run hooks...")
+    hooks_thread = threading.Thread(target=execute_hooks, args=("post_run",), daemon=True)
+    hooks_thread.start()
+    hooks_thread.join(timeout=5)
 
-    print("Downloads shutdown started, exiting immediately...")
+    logger.info("Downloads shutdown started, exiting immediately...")
     os._exit(0)
 
 

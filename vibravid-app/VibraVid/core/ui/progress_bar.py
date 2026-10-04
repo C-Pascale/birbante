@@ -5,14 +5,35 @@ from rich.text import Text
 
 from VibraVid.utils import internet_manager
 
-
 SHOW_ELAPSED_REMAINING = True
 SHOW_SIZE = True
 SHOW_DURATION = False
 
 
+class StatusLine:
+    """Single extra rich-markup line rendered above the progress bars."""
+    def __init__(self):
+        self._text = ""
+
+    def set_text(self, text: str) -> None:
+        self._text = text or ""
+
+    def __rich_console__(self, console, options):
+        # Yield nothing when there's no text, so the Live/Group above the progress bars
+        # doesn't reserve a blank line for downloads that never call set_text().
+        if self._text:
+            yield Text.from_markup(self._text)
+
+
 class CustomBarColumn(ProgressColumn):
-    def __init__(self, bar_width=30, complete_char="-", incomplete_char="-", complete_style="bright_magenta", incomplete_style="dim white"):
+    def __init__(
+        self,
+        bar_width=30,
+        complete_char="-",
+        incomplete_char="-",
+        complete_style="bright_magenta",
+        incomplete_style="dim white",
+    ):
         super().__init__()
         self.bar_width = bar_width
         self.complete_char = complete_char
@@ -37,21 +58,11 @@ class CustomBarColumn(ProgressColumn):
         return text
 
 
-class CompactTimeColumn(ProgressColumn):
-    def render(self, task):
-        if not SHOW_ELAPSED_REMAINING:
-            return Text("")
-        elapsed = task.finished_time if task.finished else task.elapsed
-        if elapsed is None:
-            return Text.from_markup("[yellow]--:--[/yellow]")
-        return Text.from_markup(f"[yellow]{internet_manager.format_time(elapsed)}[/yellow]")
-
-
 class CompactTimeRemainingColumn(ProgressColumn):
     def render(self, task):
         if not SHOW_ELAPSED_REMAINING:
             return Text("")
-        
+
         # For live streams show content duration downloaded
         if task.fields.get("segment", "").endswith("/~"):
             duration = task.fields.get("duration", "")
@@ -59,39 +70,14 @@ class CompactTimeRemainingColumn(ProgressColumn):
                 d = duration.split("/")[0] if "/" in duration else duration
                 return Text.from_markup(f"[green]{d}[/green]")
             return Text.from_markup("[dim]--:--[/dim]")
-        
-        remaining = task.time_remaining
+
+        # Producers that know the byte total and speed send their own ETA ("eta" present, even if None),
+        # refreshed with every speed update; rich's estimate is based on the integer pct and goes stale.
+        remaining = task.fields["eta"] if "eta" in task.fields else task.time_remaining
         if remaining is None:
             return Text.from_markup("[cyan]--:--[/cyan]")
         return Text.from_markup(f"[cyan]{internet_manager.format_time(remaining)}[/cyan]")
 
-
-class ColoredSegmentColumn(ProgressColumn):
-    def render(self, task):
-        segment = task.fields.get("segment") or "0/0"
-        text = Text()
-        if "/" in segment:
-            current, total = segment.split("/", 1)
-            text.append(current, style="green")
-            text.append("/", style="dim")
-            text.append(total, style="cyan")
-        else:
-            text.append(segment, style="yellow")
-        return text
-
-
-class SizeColumn(ProgressColumn):
-    def render(self, task):
-        size = task.fields.get("size", "0B/0B")
-        text = Text()
-        if "/" in size:
-            current, total = size.split("/")
-            text.append(current, style="dim")
-            text.append("/", style="dim")
-            text.append(total, style="green")
-        else:
-            text.append(size, style="green")
-        return text
 
 class TransferStatsColumn(ProgressColumn):
     def render(self, task):
@@ -109,7 +95,7 @@ class TransferStatsColumn(ProgressColumn):
             if "/" in size:
                 current, total = size.split("/", 1)
                 text.append(current, style="dim")
-                text.append("/", style="dim")
+                text.append(" / ", style="dim")
                 text.append(total, style="green")
             else:
                 text.append(size, style="green")
@@ -136,7 +122,7 @@ class TransferStatsColumn(ProgressColumn):
         if speed:
             if has_content:
                 text.append(" ")
-            text.append("@", style="dim")
+            text.append("·", style="dim")
             text.append(" ")
             text.append(speed, style="red")
 

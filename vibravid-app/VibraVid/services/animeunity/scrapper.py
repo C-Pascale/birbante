@@ -1,10 +1,10 @@
 # 01.03.24
 
 import logging
+import threading
 
+from VibraVid.services._base.object import Episode, EpisodeManager
 from VibraVid.utils.http_client import create_client, get_headers
-from VibraVid.services._base.object import EpisodeManager, Episode
-
 
 logger = logging.getLogger(__name__)
 
@@ -13,7 +13,7 @@ class ScrapeSerieAnime:
     def __init__(self, url: str):
         """
         Initialize the media scraper for a specific website.
-        
+
         Args:
             url (str): Url of the streaming site
         """
@@ -21,6 +21,7 @@ class ScrapeSerieAnime:
         self.headers = get_headers()
         self.url = url
         self.episodes_cache = None
+        self._fetch_lock = threading.Lock()
 
     def setup(self, version: str = None, media_id: int = None, series_name: str = None):
         self.version = version
@@ -30,22 +31,23 @@ class ScrapeSerieAnime:
             self.is_series = True
             self.series_name = series_name
             self.obj_episode_manager: EpisodeManager = EpisodeManager()
-            
+
     def get_count_episodes(self):
         """
         Retrieve total number of episodes for the selected media.
         This includes partial episodes (like episode 6.5).
-        
+
         Returns:
             int: Total episode count including partial episodes
         """
-        if self.episodes_cache is None:
-            self._fetch_all_episodes()
-            
+        with self._fetch_lock:
+            if self.episodes_cache is None:
+                self._fetch_all_episodes()
+
         if self.episodes_cache:
             return len(self.episodes_cache)
         return None
-    
+
     def _fetch_all_episodes(self):
         """
         Fetch all episodes data at once and cache it
@@ -56,18 +58,15 @@ class ScrapeSerieAnime:
                 response = client.get(f"{self.url}/info_api/{self.media_id}/")
             response.raise_for_status()
             initial_count = response.json()["episodes_count"]
-            
+
             all_episodes = []
             start_range = 0
-            
+
             # Fetch episodes in chunks
             while start_range <= initial_count:
                 end_range = min(start_range + 119, initial_count)
-                params={
-                    "start_range": start_range,
-                    "end_range": end_range
-                }
-                
+                params = {"start_range": start_range, "end_range": end_range}
+
                 with create_client(headers=self.headers) as client:
                     response = client.get(f"{self.url}/info_api/{self.media_id}/1", params=params)
                 response.raise_for_status()
@@ -75,7 +74,7 @@ class ScrapeSerieAnime:
                 chunk_episodes = response.json().get("episodes", [])
                 all_episodes.extend(chunk_episodes)
                 start_range = end_range + 1
-            
+
             self.episodes_cache = all_episodes
         except Exception as e:
             logger.error(f"Error fetching all episodes: {e}")
@@ -85,23 +84,16 @@ class ScrapeSerieAnime:
         """
         Get episode info from cache
         """
-        if self.episodes_cache is None:
-            self._fetch_all_episodes()
-            
+        with self._fetch_lock:
+            if self.episodes_cache is None:
+                self._fetch_all_episodes()
+
         if self.episodes_cache and 0 <= index_ep < len(self.episodes_cache):
             ep = self.episodes_cache[index_ep]
-            return Episode(
-                id=ep.get('id'),
-                number=ep.get('number'),
-                name=f"Episode {ep.get('number')}"
-            )
+            return Episode(id=ep.get("id"), number=ep.get("number"), name=f"Episode {ep.get('number')}")
         return None
-
 
     # ------------- FOR GUI -------------
     def getNumberSeason(self) -> int:
-        """
-        Get the total number of seasons available for the anime.
-        Note: AnimeUnity typically doesn't have seasons, so returns 1.
-        """
+        """Get the total number of seasons available for the anime."""
         return 1

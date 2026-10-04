@@ -1,4 +1,16 @@
 services:
+  bypasser:
+    profiles: ["bypasser"]
+    build:
+      context: ./docker/bypasser
+    container_name: ${BYPASSER_CONTAINER_NAME:-bypasser}
+    shm_size: "1gb"
+    ports:
+      - "8192:8192"
+    networks:
+      - vibravid_network
+    restart: unless-stopped
+
   vibravid:
     image: ghcr.io/astraelabs/vibravid:${VIBRAVID_TAG:-latest}
     build:
@@ -9,12 +21,18 @@ services:
     ### Networking
     ports:
       - "${VIBRAVID_PORT:-8000}:8000"
-    # Uncomment for custom DNS (e.g., Cloudflare DNS)
-    # dns:
-    #   - 1.1.1.1
-    #   - 8.8.8.8
+    # Bypass Docker's embedded DNS proxy (127.0.0.11)
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     networks:
       - vibravid_network
+
+    ### Service dependencies
+    depends_on:
+      bypasser:
+        condition: service_started
+        required: false
 
     ### Volumes - Persistent Data
     volumes:
@@ -25,9 +43,11 @@ services:
       # (e.g. /volume2/Movies on a NAS). Named volume used when variable is not set.
       - ${VIBRAVID_VIDEO_DIR:-vibravid_videos}:/app/Video
       # Logs persistence
-      - ${VIBRAVID_LOGS_DIR:-vibravid_logs}:/app/logs
+      - ${VIBRAVID_LOGS_DIR:-vibravid_logs}:/app/.cache/logs
       # Configuration persistence
       - ${VIBRAVID_CONFIG_DIR:-vibravid_config}:/app/Conf
+      # CDM / binary directory persistence
+      - ${VIBRAVID_BINARY_DIR:-vibravid_binary}:/home/appuser/.local/bin/binary
       # Docker socket — enables the in-app "Update now" button to pull the new
       # image and recreate the container by driving the host Docker daemon.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -46,7 +66,7 @@ services:
       DJANGO_DB_DIR: "/app/data"
       DJANGO_SECRET_KEY: "change-me-to-a-secure-key"
       PYTHONUNBUFFERED: "1"
-      PYTHONPATH: "/app:${PYTHONPATH}"
+      PYTHONPATH: "/app"
 
       # User / group ID for file ownership on host-mounted volumes.
       # Set these to match the uid/gid that owns your NAS share so that
@@ -56,8 +76,11 @@ services:
       # PGID: "1000"
 
       # Host Configuration
-      ALLOWED_HOSTS: "localhost,127.0.0.1"
+      ALLOWED_HOSTS: "localhost,127.0.0.1,vibravid"
       CSRF_TRUSTED_ORIGINS: "http://localhost:8000,http://127.0.0.1:8000"
+
+      # ── Turnstile solver sidecar ──
+      BYPASSER_URL: "http://bypasser:8192"
       
       # Uncomment for private network deployment (behind reverse proxy)
       # USE_X_FORWARDED_HOST: "true"
@@ -69,6 +92,8 @@ services:
       # WATCHLIST_AUTO_INTERVAL_SECONDS: "14400"
 
       # ── ARR Integration (Sonarr / Radarr / Overseerr) ──
+      # TMDB credentials are configured exclusively through the environment.
+      TMDB_API_KEY: "${TMDB_API_KEY:-}"
       # USE_ARR_SERVICES: "false"
       # ENABLE_ARR_POLLING: "true"
       # ENABLE_SEERR_WEBHOOK: "false"
@@ -93,6 +118,45 @@ services:
     #       cpus: '1'
     #       memory: 1G
 
+  telegram:
+    profiles: ["telegram"]
+    image: ghcr.io/astraelabs/vibravid:${VIBRAVID_TAG:-latest}
+    build:
+      context: .
+      dockerfile: dockerfile
+    container_name: ${TELEGRAM_CONTAINER_NAME:-vibravid-telegram}
+    entrypoint: ["/bin/sh", "/app/docker/telegram-entrypoint.sh"]
+
+    networks:
+      - vibravid_network
+
+    depends_on:
+      vibravid:
+        condition: service_started
+
+    ### Credentials: dedicated .env file
+    env_file:
+      - path: ./.env.telegram
+        required: false
+
+    volumes:
+      # Read-only: the bot only reads the TELEGRAM section of config.json
+      # (enabled/gui_url/max_results); it never writes to Conf.
+      - ${VIBRAVID_CONFIG_DIR:-vibravid_config}:/app/Conf:ro
+      # Telethon session + per-user site-filter prefs. Writable, bot-only.
+      - telegram_state:/app/tgstate
+
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PYTHONPATH: "/app"
+      STATE_DIR: "/app/tgstate"
+      VIBRAVID_CONFIG: "/app/Conf/config.json"
+      # TG_GUI_URL default (http://vibravid:8000) already matches this
+      # compose network; override here or in .env.telegram if needed.
+      # VIBRAVID_BOT_SECRET: ""
+
+    restart: unless-stopped
+
 ### Persistent Named Volumes
 # These are only created when the corresponding VIBRAVID_*_DIR variable is NOT set to a host
 # path. If you override a variable with a host path (e.g. VIBRAVID_VIDEO_DIR=/mnt/nas/movies),
@@ -105,6 +169,10 @@ volumes:
   vibravid_logs:
     driver: local
   vibravid_config:
+    driver: local
+  vibravid_binary:
+    driver: local
+  telegram_state:
     driver: local
 
 ### Internal Network

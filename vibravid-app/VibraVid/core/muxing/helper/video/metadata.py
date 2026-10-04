@@ -2,77 +2,148 @@
 
 import json
 import logging
+import os
 import subprocess
 
-from VibraVid.setup import get_ffprobe_path
+from VibraVid.core.muxing.helper._ffprobe_cache import ffprobe_cached
 from VibraVid.core.utils.codec import get_short_codec
-
+from VibraVid.core.utils.language import language_variants
+from VibraVid.core.utils.resolution import classify_resolution as _classify_resolution
+from VibraVid.setup import get_ffprobe_path
 
 logger = logging.getLogger(__name__)
 
 
-def get_media_metadata(file_path: str) -> dict:
-    """
-    Extract quality (resolution), languages, and codecs from a media file using ffprobe.
+_EMPTY_METADATA = {
+    "quality": "",
+    "height": 0,
+    "language": "",
+    "video_codec": "",
+    "video_bitrate": 0,
+    "audio_codec": "",
+    "audio_tracks": [],
+    "audio_flags": "",
+    "sub_language": "",
+    "sub_flags": "",
+    "sub_codec": "",
+    "subtitle_tracks": [],
+}
 
-    Returns:
-        dict: {'quality': str, 'language': str, 'video_codec': str, 'audio_codec': str}
-    """
-    cmd = [get_ffprobe_path(), '-v', 'error', '-show_streams', '-print_format', 'json', file_path]
+
+def _disposition_flags(disposition: dict) -> list:
+    """Return the flag names (upper-case) that are set to 1 in an ffprobe stream disposition dict."""
+    order = ("forced", "hearing_impaired", "visual_impaired", "comment", "default")
+    labels = {"hearing_impaired": "SDH", "visual_impaired": "AD"}
+    return [labels.get(name, name.upper()) for name in order if disposition.get(name)]
+
+
+@ffprobe_cached
+def get_media_metadata(file_path: str) -> dict:
+    """Extract quality (resolution), languages, codecs and flags from a media file using ffprobe."""
+    cmd = [get_ffprobe_path(), "-v", "error", "-show_streams", "-print_format", "json", file_path]
+    logger.info(f"Running get_media_metadata for {os.path.basename(file_path)} with cmd: {' '.join(cmd)}")
 
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, encoding="utf-8", errors="replace")
         if result.returncode != 0:
             logger.error(f"ffprobe error while extracting metadata for file {file_path}: {result.stderr.strip()}")
-            return {"quality": "", "language": "", "video_codec": "", "audio_codec": ""}
+            return dict(_EMPTY_METADATA)
 
         info = json.loads(result.stdout)
-        streams = info.get('streams', [])
+        streams = info.get("streams", [])
+        container_bitrate = int((info.get("format") or {}).get("bit_rate") or 0)
         quality_val = ""
+        height_val = 0
         vcodec_val = ""
+        vbitrate_val = 0
 
         for s in streams:
-            if s.get('codec_type') == 'video':
-                height = s.get('height')
-                if height:
-                    if height >= 2160:
-                        quality_val = "2160p"
-                    elif height >= 1440:
-                        quality_val = "1440p"
-                    elif height >= 1080:
-                        quality_val = "1080p"
-                    elif height >= 720:
-                        quality_val = "720p"
-                    elif height >= 480:
-                        quality_val = "480p"
-                    else:
-                        quality_val = f"{height}p"
+            if s.get("codec_type") == "video":
+                height_val = s.get("height") or 0
+                quality_val = _classify_resolution(s.get("width"), height_val)
 
-                raw_vcodec = s.get('codec_name', '')
+                raw_vcodec = s.get("codec_name", "")
                 vcodec_val = get_short_codec("video", raw_vcodec)
+                vbitrate_val = int(s.get("bit_rate") or 0) or container_bitrate
                 break
 
         languages_found = []
         acodecs_found = []
+        audio_tracks = []
+        audio_flags_found = []
         for s in streams:
-            if s.get('codec_type') == 'audio':
-                lang = s.get('tags', {}).get('language')
-                if lang:
-                    lang = lang.upper()
-                    if lang not in languages_found:
-                        languages_found.append(lang)
-
-                raw_acodec = s.get('codec_name', '')
+            if s.get("codec_type") == "audio":
+                lang = s.get("tags", {}).get("language") or ""
+                raw_acodec = s.get("codec_name", "")
                 short_acodec = get_short_codec("audio", raw_acodec)
-                if short_acodec and short_acodec not in acodecs_found:
-                    acodecs_found.append(short_acodec)
+
+                if lang:
+                    lang_up = lang.upper()
+                    if lang_up not in languages_found:
+                        languages_found.append(lang_up)
+                    if short_acodec and short_acodec not in acodecs_found:
+                        acodecs_found.append(short_acodec)
+
+                    flags = _disposition_flags(s.get("disposition", {}) or {})
+                    audio_flags_found.extend(f for f in flags if f not in audio_flags_found)
+                    audio_tracks.append(
+                        {
+                            "language": lang_up,
+                            "codec": short_acodec,
+                            "flags": flags,
+                            **language_variants(lang),
+                        }
+                    )
+
+        sub_languages_found = []
+        sub_flags_found = []
+        subtitle_tracks = []
+        scodec_val = ""
+        for s in streams:
+            if s.get("codec_type") == "subtitle":
+                if not scodec_val:
+                    scodec_val = get_short_codec("subtitle", s.get("codec_name", ""))
+
+                lang = s.get("tags", {}).get("language") or ""
+                if not lang:
+                    continue
+
+                lang_up = lang.upper()
+                if lang_up not in sub_languages_found:
+                    sub_languages_found.append(lang_up)
+
+                disposition = s.get("disposition", {}) or {}
+                forced = bool(disposition.get("forced"))
+                sdh = bool(disposition.get("hearing_impaired"))
+                cc = sdh  # muxer only exposes a single hearing_impaired flag; CC and SDH share it
+                flags = _disposition_flags(disposition)
+                sub_flags_found.extend(f for f in flags if f not in sub_flags_found)
+
+                subtitle_tracks.append(
+                    {
+                        "language": lang_up,
+                        "forced": forced,
+                        "sdh": sdh,
+                        "cc": cc,
+                        "flags": flags,
+                        **language_variants(lang),
+                    }
+                )
 
         return {
             "quality": quality_val,
+            "height": height_val,
             "language": "-".join(languages_found) if languages_found else "",
             "video_codec": vcodec_val,
-            "audio_codec": "-".join(acodecs_found) if acodecs_found else ""
+            "video_bitrate": vbitrate_val,
+            "audio_codec": "-".join(acodecs_found) if acodecs_found else "",
+            "audio_tracks": audio_tracks,
+            "audio_flags": "-".join(audio_flags_found),
+            "sub_language": "-".join(sub_languages_found) if sub_languages_found else "",
+            "sub_flags": "-".join(sub_flags_found),
+            "sub_codec": scodec_val,
+            "subtitle_tracks": subtitle_tracks,
         }
 
     except Exception:
-        return {"quality": "", "language": "", "video_codec": "", "audio_codec": ""}
+        return dict(_EMPTY_METADATA)

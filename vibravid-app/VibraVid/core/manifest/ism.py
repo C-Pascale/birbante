@@ -1,43 +1,47 @@
 # 03.05.26
 
-import re
 import logging
+import re
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, List, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 from rich.console import Console
 
+from VibraVid.core.drm.system import DRMType, _DRMSystems
+from VibraVid.core.manifest._utils import fast_urljoin, is_simple_relative_ref, save_raw_manifest
+from VibraVid.core.manifest.stream import DRMInfo, Segment, Stream
+from VibraVid.core.utils.codec import infer_video_range
+from VibraVid.core.utils.language import resolve_locale
 from VibraVid.utils import config_manager
 from VibraVid.utils.http_client import create_client, get_headers
-from VibraVid.core.manifest.stream import DRMInfo, Segment, Stream
-from VibraVid.core.utils.language import resolve_locale
-from VibraVid.core.manifest._utils import save_raw_manifest
-from VibraVid.core.drm.system import _DRMSystems, DRMType
-
 
 console = Console()
 logger = logging.getLogger(__name__)
 
 _PLAYREADY_SYSTEM_ID = _DRMSystems.to_system_id(_DRMSystems.PLAYREADY)
-_WIDEVINE_SYSTEM_ID  = _DRMSystems.to_system_id(_DRMSystems.WIDEVINE)
+_WIDEVINE_SYSTEM_ID = _DRMSystems.to_system_id(_DRMSystems.WIDEVINE)
 
-_FOURCC_TO_CODEC: Dict[str, str] = {
-    "h264": "avc1", 
-    "avc1": "avc1", 
+_BITRATE_RE = re.compile(r"\{[Bb]itrate\}")
+_STARTTIME_RE = re.compile(r"\{start[ _][Tt]ime\}|\{[Ss]tart[Tt]ime\}")
+_TECHNICAL_STREAM_NAME_RE = re.compile(r"_(audio|video|subtitle)_|_\d+k?$|^(text|audio|video|subtitle|track|stream)[-_]?\d+$", re.IGNORECASE)
+
+_FOURCC_TO_CODEC: dict[str, str] = {
+    "h264": "avc1",
+    "avc1": "avc1",
     "avc ": "avc1",
-    "hevc": "hvc1", 
-    "hvc1": "hvc1", 
+    "hevc": "hvc1",
+    "hvc1": "hvc1",
     "hev1": "hvc1",
-    "aacl": "mp4a.40.2", 
-    "aach": "mp4a.40.5", 
+    "aacl": "mp4a.40.2",
+    "aach": "mp4a.40.5",
     "aacp": "mp4a.40.29",
-    "ec-3": "ec-3",  
+    "ec-3": "ec-3",
     "ac-3": "ac-3",
-    "wma2": "wma",   
+    "wma2": "wma",
     "wmap": "wmap",
-    "ttml": "ttml",  
+    "ttml": "ttml",
     "dfxp": "ttml",
 }
 
@@ -46,15 +50,19 @@ def _fourcc_to_codec(fourcc: str) -> str:
     return _FOURCC_TO_CODEC.get((fourcc or "").lower(), (fourcc or "").lower())
 
 
+def _is_technical_stream_name(name: str) -> bool:
+    return bool(name) and bool(_TECHNICAL_STREAM_NAME_RE.search(name.lower()))
+
+
 class ISMParser:
-    def __init__(self, ism_url: str, headers: Optional[Dict[str, str]] = None, content: Optional[str] = None):
+    def __init__(self, ism_url: str, headers: dict[str, str] | None = None, content: str | None = None):
         self.ism_url = ism_url
         self.headers = headers or {}
         self._injected = content
-        self.raw_content: Optional[str] = content
-        self._root: Optional[ET.Element] = None
+        self.raw_content: str | None = content
+        self._root: ET.Element | None = None
         self._base_url = self._calc_base_url(ism_url)
-        self._timescale: int = 10_000_000   # ISM default: 100-nanosecond ticks
+        self._timescale: int = 10_000_000  # ISM default: 100-nanosecond ticks
         self._manifest_is_live: bool = False
 
     @staticmethod
@@ -74,24 +82,46 @@ class ISMParser:
             path += "/"
         return f"{p.scheme}://{p.netloc}{path}"
 
+    @staticmethod
+    def _parse_xml(raw: bytes | str) -> "tuple[ET.Element, str]":
+        """Parse Smooth Streaming XML, honouring the ``<?xml encoding=...?>`` declaration / BOM."""
+        if isinstance(raw, str):
+            data = raw.encode("utf-8")
+        else:
+            data = raw
+        
+        root = ET.fromstring(data)  # bytes -> encoding taken from the XML decl / BOM
+        for enc in ("utf-8-sig", "utf-16", "latin-1"):
+            try:
+                text = data.decode(enc)
+                break
+            except (UnicodeDecodeError, LookupError):
+                continue
+        else:
+            text = data.decode("utf-8", errors="replace")
+        return root, text
+
     def fetch_manifest(self) -> bool:
         """Fetch (or use injected) manifest XML and parse it into ``self._root``."""
+        start_parsing_time = time.time()
+
         if self._injected:
-            self.raw_content = self._injected
             try:
-                self._root = ET.fromstring(self.raw_content)
+                self._root, self.raw_content = self._parse_xml(self._injected)
+                logger.info(f"ISMParser: injected XML parsed in {time.time() - start_parsing_time:.2f}s")
                 return True
             except ET.ParseError as exc:
                 logger.error(f"ISMParser: injected XML parse error: {exc}")
-                self._injected = None   # fall through to network fetch
+                self._injected = None  # fall through to network fetch
 
         if self.ism_url.startswith("file://"):
             try:
                 from urllib.request import url2pathname
+
                 local_path = Path(url2pathname(urlparse(self.ism_url).path))
-                self.raw_content = local_path.read_text(encoding="utf-8")
                 self._base_url = local_path.parent.as_uri() + "/"
-                self._root = ET.fromstring(self.raw_content)
+                self._root, self.raw_content = self._parse_xml(local_path.read_bytes())
+                logger.info(f"ISMParser: local ISM manifest in {time.time() - start_parsing_time:.2f}s")
                 return True
             except Exception as exc:
                 console.print(f"[red]Failed to read local ISM manifest: {exc}.")
@@ -105,8 +135,17 @@ class ISMParser:
             with create_client(headers=hdrs, timeout=timeout, follow_redirects=True) as c:
                 r = c.get(self.ism_url)
                 r.raise_for_status()
-                self.raw_content = r.text
-            self._root = ET.fromstring(self.raw_content)
+                content = r.content
+                effective_url = str(r.url)
+
+            # The manifest host may 302 to a session/edge-specific CDN node (e.g.
+            # a load-balancer redirecting to "ecNN-....cdn...pl") -- fragment URLs
+            # must be resolved against that final host, not the pre-redirect one.
+            if effective_url and effective_url != self.ism_url:
+                self._base_url = self._calc_base_url(effective_url)
+
+            self._root, self.raw_content = self._parse_xml(content)
+            logger.info(f"ISMParser: fetched and parsed ISM in {time.time() - start_parsing_time:.2f}s")
             return True
         except Exception as exc:
             console.print(f"[red]Error fetching/parsing ISM manifest: {exc}[/red]")
@@ -116,7 +155,7 @@ class ISMParser:
     def save_raw(self, directory: Path) -> Path:
         return save_raw_manifest(self.raw_content, directory, "raw.ism")
 
-    def parse_streams(self) -> List[Stream]:
+    def parse_streams(self) -> list[Stream]:
         """
         Parse the ISM manifest into a flat list of :class:`Stream` objects.
 
@@ -128,7 +167,7 @@ class ISMParser:
             return []
 
         root = self._root
-        streams: List[Stream] = []
+        streams: list[Stream] = []
 
         # ── Global metadata ───────────────────────────────────────────────────
         self._timescale = int(root.get("TimeScale", "10000000") or "10000000")
@@ -170,10 +209,12 @@ class ISMParser:
                 continue
 
             for ql in si.findall("QualityLevel"):
-                s = self._parse_quality_level(ql, stype, lang_raw, si_name, default_lang, global_duration, url_template, timeline, global_drm)
+                s = self._parse_quality_level(
+                    ql, stype, lang_raw, si_name, default_lang, global_duration, url_template, timeline, global_drm
+                )
                 if s is not None:
                     streams.append(s)
-                    logger.info(f"ISM add | {s}")
+                    logger.info(f"{s}")
 
         if self._manifest_is_live:
             for s in streams:
@@ -182,11 +223,11 @@ class ISMParser:
         logger.info(f"ISM manifest type: {'LIVE' if self._manifest_is_live else 'VOD'} | streams={len(streams)}")
         return streams
 
-    def _parse_chunk_timeline(self, si_element, global_duration: float) -> List[int]:
+    def _parse_chunk_timeline(self, si_element, global_duration: float) -> list[int]:
         """
         Expand ``<c>`` elements into a list of absolute start times (in timescale ticks).
         """
-        timeline: List[int] = []
+        timeline: list[int] = []
         current_time: int = 0
 
         for c in si_element.findall("c"):
@@ -224,16 +265,29 @@ class ISMParser:
 
         return timeline
 
-    def _parse_quality_level(self, ql, stype: str, lang_raw: str, si_name: str, default_lang: str, global_duration: float, url_template: str, timeline: List[int], global_drm: DRMInfo,) -> Optional[Stream]:
+    def _parse_quality_level(
+        self,
+        ql,
+        stype: str,
+        lang_raw: str,
+        si_name: str,
+        default_lang: str,
+        global_duration: float,
+        url_template: str,
+        timeline: list[int],
+        global_drm: DRMInfo,
+    ) -> Stream | None:
         """Parse a single ``<QualityLevel>`` into a :class:`Stream`."""
         bitrate = int(ql.get("Bitrate") or ql.get("bitrate") or "0")
-        fourcc  = ql.get("FourCC") or ql.get("Codec") or ""
+        fourcc = ql.get("FourCC") or ql.get("Codec") or ""
 
         s = Stream(type=stype, format="ism")
         s.bitrate = bitrate
         s.duration = global_duration
         s.is_live = self._manifest_is_live
-        s.drm = global_drm
+
+        # Smooth Streaming/PlayReady protects audio/video sample data only -- subtitle (TTML) StreamIndex entries are never actually encrypted,
+        s.drm = global_drm if stype != "subtitle" else DRMInfo()
 
         # Codec
         s.codecs = _fourcc_to_codec(fourcc) or fourcc
@@ -274,7 +328,7 @@ class ISMParser:
         return s
 
     def _parse_video_fields(self, ql, s: Stream) -> None:
-        s.width  = int(ql.get("MaxWidth")  or ql.get("Width")  or "0")
+        s.width = int(ql.get("MaxWidth") or ql.get("Width") or "0")
         s.height = int(ql.get("MaxHeight") or ql.get("Height") or "0")
         if s.width and s.height:
             s.resolution = f"{s.width}x{s.height}"
@@ -285,11 +339,12 @@ class ISMParser:
 
         # Scan type: ISM does not encode this explicitly — assume progressive
         s.scan_type = "progressive"
+        s.video_range = infer_video_range(s.codecs)
 
     def _parse_audio_fields(self, ql, s: Stream, lang_raw: str, si_name: str, default_lang: str) -> None:
         s.language = lang_raw or "und"
         s.resolved_language = resolve_locale(lang_raw) if lang_raw else ""
-        s.name = si_name or lang_raw
+        s.name = "" if _is_technical_stream_name(si_name) else (si_name or lang_raw)
 
         sr = ql.get("SamplingRate") or ql.get("AudioSamplingRate") or ""
         if sr:
@@ -309,26 +364,31 @@ class ISMParser:
     def _parse_subtitle_fields(self, ql, s: Stream, lang_raw: str, si_name: str, fourcc: str) -> None:
         s.language = lang_raw or "und"
         s.resolved_language = resolve_locale(lang_raw) if lang_raw else ""
-        s.name = si_name or lang_raw
+        s.name = "" if _is_technical_stream_name(si_name) else (si_name or lang_raw)
 
         # ISM subtitle content is virtually always TTML/DFXP
         fc_low = (fourcc or "").lower()
         s.format = "ttml" if ("ttml" in fc_low or "dfxp" in fc_low or not fc_low) else fc_low
 
-    def _apply_chunk_timeline(self, stream: Stream, url_template: str, bitrate: int, timeline: List[int]) -> None:
+    def _apply_chunk_timeline(self, stream: Stream, url_template: str, bitrate: int, timeline: list[int]) -> None:
         """
         Expand a chunk timeline into ``stream.segments`` using the URL template.
         """
+        url_with_bitrate = _BITRATE_RE.sub(str(bitrate), url_template)
+        ref_is_simple = is_simple_relative_ref(url_with_bitrate)
+
+        is_subtitle = stream.type == "subtitle"
         for idx, start_time in enumerate(timeline):
-            url = url_template
-            url = re.sub(r"\{[Bb]itrate\}",         str(bitrate),    url)
-            url = re.sub(r"\{start[ _][Tt]ime\}",   str(start_time), url)
-
-            # Broader fallback for non-standard token forms
-            url = re.sub(r"\{[Ss]tart[Tt]ime\}",    str(start_time), url)
-
-            seg_url = urljoin(self._base_url, url)
-            stream.add_segment(Segment(seg_url, idx, "media"))
+            url = _STARTTIME_RE.sub(str(start_time), url_with_bitrate)
+            seg_url = fast_urljoin(self._base_url, url, ref_is_simple)
+            seg = Segment(seg_url, idx, "media")
+            
+            if is_subtitle and self._timescale > 0:
+                if idx + 1 < len(timeline):
+                    seg.duration = (timeline[idx + 1] - start_time) / self._timescale
+                else:
+                    seg.duration = max(0.0, stream.duration - (start_time / self._timescale))
+            stream.add_segment(seg)
 
     def _extract_drm(self, element) -> DRMInfo:
         """
@@ -345,8 +405,8 @@ class ISMParser:
 
         for ph in protection.findall("ProtectionHeader"):
             system_id_raw = ph.get("SystemID") or ""
-            system_id     = _DRMSystems.norm_system_id(system_id_raw)
-            raw_data      = (ph.text or "").strip()
+            system_id = _DRMSystems.norm_system_id(system_id_raw)
+            raw_data = (ph.text or "").strip()
             if not raw_data:
                 continue
 
@@ -354,14 +414,14 @@ class ISMParser:
                 # raw_data is a base64-encoded PRO — treat as "PSSH" for DRMInfo
                 info.set_pssh(raw_data, drm_type_hint=DRMType.PLAYREADY)
                 info.set_method(_PLAYREADY_SYSTEM_ID)
-                logger.info(f"ISMParser: PlayReady PRO found (len={len(raw_data)})")
+                logger.debug(f"ISMParser: PlayReady PRO found (len={len(raw_data)})")
 
                 # Attempt KID extraction from the PRO binary
                 try:
                     kid = _DRMSystems.extract_kid_from_playready_pro(raw_data)
                     if kid:
                         info.set_kid(kid)
-                        logger.info(f"ISMParser: KID extracted from PRO: {kid}")
+                        logger.debug(f"ISMParser: KID extracted from PRO: {kid}")
                 except Exception as exc:
                     logger.debug(f"ISMParser: KID extraction from PRO failed: {exc}")
 
@@ -375,7 +435,7 @@ class ISMParser:
 
         return info
 
-    def get_drm_info(self) -> Dict:
+    def get_drm_info(self) -> dict:
         """
         Return DRM info in the canonical dict format used by
         ``HLSParser.get_drm_info`` and consumed by the downloader fallback::
@@ -386,18 +446,6 @@ class ISMParser:
               'fairplay':  [],
             }
         """
-        result: Dict = {"widevine": [], "playready": [], "fairplay": []}
         if self._root is None:
-            return result
-
-        drm = self._extract_drm(self._root)
-
-        pssh_wv = drm.get_pssh_for(DRMType.WIDEVINE)
-        if pssh_wv:
-            result["widevine"].append({"pssh": pssh_wv, "type": "Widevine", "kid": drm.kid})
-
-        pssh_pr = drm.get_pssh_for(DRMType.PLAYREADY)
-        if pssh_pr:
-            result["playready"].append({"pssh": pssh_pr, "type": "PlayReady", "kid": drm.kid})
-
-        return result
+            return {"widevine": [], "playready": [], "fairplay": []}
+        return self._extract_drm(self._root).to_dict()

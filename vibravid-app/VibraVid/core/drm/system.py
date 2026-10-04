@@ -1,23 +1,41 @@
 # 09.06.24
 
-import re
-import struct
 import base64
+import re
+
+
+def normalize_kid(kid) -> str:
+    """Canonical KID/KEY hex form: dash-stripped, whitespace-trimmed, lowercase."""
+    return str(kid if kid is not None else "").replace("-", "").strip().lower()
+
+
+def accumulate_content_key(keys_list: list, extracted_kids: set, kid_raw, key_raw) -> None:
+    """Format a CDM key as ``"kid:key"``. Drops all-zero keys -- CDMs (Widevine/PlayReady)"""
+    key = normalize_kid(key_raw)
+    if not key or set(key) == {"0"}:
+        return
+    
+    kid = normalize_kid(kid_raw)
+    formatted = f"{kid}:{key}"
+    if formatted not in keys_list:
+        keys_list.append(formatted)
+        extracted_kids.add(kid)
+
 
 _SYSTEMS_DATA = {
-    "WIDEVINE":    ("edef8ba979d64acea3c827dcd51d21ed", "Widevine", "WV"),
-    "PLAYREADY":   ("9a04f07998404286ab92e65be0885f95", "PlayReady", "PR"),
-    "FAIRPLAY":    ("94ce86fb07ff4f43adb893d2fa968ca2", "FairPlay", "FP"),
-    "PRIMETIME":   ("f239e769efa348509c16a903c6932efb", "Adobe Primetime", "PT"),
-    "NAGRA":       ("adb41c242dbf4a6d958b4457c0d27b95", "Nagra", "NA"),
-    "CLEARKEY":    ("1077efecc0b24d02ace33c1e52e2fb4b", "ClearKey", "CK"),
+    "WIDEVINE": ("edef8ba979d64acea3c827dcd51d21ed", "Widevine", "WV"),
+    "PLAYREADY": ("9a04f07998404286ab92e65be0885f95", "PlayReady", "PR"),
+    "FAIRPLAY": ("94ce86fb07ff4f43adb893d2fa968ca2", "FairPlay", "FP"),
+    "PRIMETIME": ("f239e769efa348509c16a903c6932efb", "Adobe Primetime", "PT"),
+    "NAGRA": ("adb41c242dbf4a6d958b4457c0d27b95", "Nagra", "NA"),
+    "CLEARKEY": ("1077efecc0b24d02ace33c1e52e2fb4b", "ClearKey", "CK"),
     "CLEARKEY_V1": ("e2719d58a985b3c9781ab030af78d30e", "ClearKey (v0.1)", "CK"),
-    "IRDETO":      ("644fe7b5260f4fad949a0762ffd8b0f4", "Irdeto", "IR"),
-    "CMLA":        ("69f908af481646ea910ccd5dcccb0a3a", "CMLA (OMA DRM)", "CM"),
-    "ITTIAM":      ("80a6be7e14484c379e70d5aebe04c8d2", "Ittiam", "IT"),
+    "IRDETO": ("644fe7b5260f4fad949a0762ffd8b0f4", "Irdeto", "IR"),
+    "CMLA": ("69f908af481646ea910ccd5dcccb0a3a", "CMLA (OMA DRM)", "CM"),
+    "ITTIAM": ("80a6be7e14484c379e70d5aebe04c8d2", "Ittiam", "IT"),
     "SECUREMEDIA": ("3ea8778f77424bf9b18be834b2356d01", "SecureMedia", "SM"),
-    "MARLIN":      ("5e629af538da4332a621485ea588cb3f", "Marlin", "ML"),
-    "MARLIN_MSB":  ("29701fe43cc74a348c5bae90c7439a47", "Marlin", "ML"),
+    "MARLIN": ("5e629af538da4332a621485ea588cb3f", "Marlin", "ML"),
+    "MARLIN_MSB": ("29701fe43cc74a348c5bae90c7439a47", "Marlin", "ML"),
 }
 
 
@@ -47,7 +65,7 @@ class _DRMSystems(dict):
     @staticmethod
     def to_system_id(hex_id: str) -> str:
         """Convert 32-char hex to dashed UUID format (8-4-4-4-12)."""
-        h = hex_id.replace("-", "").lower()
+        h = normalize_kid(hex_id)
         if len(h) != 32:
             raise ValueError(f"Expected 32 hex chars, got {len(h)}: {hex_id!r}")
         return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
@@ -75,14 +93,14 @@ class _DRMSystems(dict):
 
             offset = 6
             while offset + 4 <= len(data):
-                rec_type = int.from_bytes(data[offset:offset + 2], "little")
-                rec_len = int.from_bytes(data[offset + 2:offset + 4], "little")
+                rec_type = int.from_bytes(data[offset : offset + 2], "little")
+                rec_len = int.from_bytes(data[offset + 2 : offset + 4], "little")
                 offset += 4
                 if rec_len <= 0 or offset + rec_len > len(data):
                     break
 
                 if rec_type == 0x0001:
-                    wrm_xml = data[offset:offset + rec_len].decode("utf-16-le", errors="ignore")
+                    wrm_xml = data[offset : offset + rec_len].decode("utf-16-le", errors="ignore")
 
                     m = re.search(r"<KID[^>]*>([A-Za-z0-9+/=]+)</KID>", wrm_xml)
                     if m:
@@ -90,9 +108,10 @@ class _DRMSystems(dict):
                         kid_bytes = base64.b64decode(kid_b64)
                         if len(kid_bytes) == 16:
                             b = kid_bytes
-                            return (f"{b[3]:02x}{b[2]:02x}{b[1]:02x}{b[0]:02x}"
-                                    f"{b[5]:02x}{b[4]:02x}{b[7]:02x}{b[6]:02x}"
-                                    + b[8:16].hex())
+                            return (
+                                f"{b[3]:02x}{b[2]:02x}{b[1]:02x}{b[0]:02x}"
+                                f"{b[5]:02x}{b[4]:02x}{b[7]:02x}{b[6]:02x}" + b[8:16].hex()
+                            )
 
                     m = re.search(r'KeyID="([^"]+)"', wrm_xml)
                     if m:
@@ -103,9 +122,13 @@ class _DRMSystems(dict):
                         kid_b64 = m.group(1)
                         kid_bytes = base64.b64decode(kid_b64 + "==")
                         if len(kid_bytes) >= 16:
-                            return (kid_bytes[3::-1].hex() + kid_bytes[5:3:-1].hex()
-                                    + kid_bytes[7:5:-1].hex() + kid_bytes[8:10].hex()
-                                    + kid_bytes[10:16].hex())
+                            return (
+                                kid_bytes[3::-1].hex()
+                                + kid_bytes[5:3:-1].hex()
+                                + kid_bytes[7:5:-1].hex()
+                                + kid_bytes[8:10].hex()
+                                + kid_bytes[10:16].hex()
+                            )
 
                 offset += rec_len
 
@@ -115,18 +138,83 @@ class _DRMSystems(dict):
         return None
 
     @staticmethod
+    def extract_kids_from_playready_pro(pro_b64: str) -> list[str]:
+        """Extract all KIDs from base64 PlayReady Object (PRO) or WRM Header."""
+        try:
+            data = base64.b64decode(pro_b64)
+        except Exception:
+            return []
+
+        kids: list[str] = []
+        try:
+            if len(data) < 6:
+                return []
+
+            offset = 6
+            while offset + 4 <= len(data):
+                rec_type = int.from_bytes(data[offset : offset + 2], "little")
+                rec_len = int.from_bytes(data[offset + 2 : offset + 4], "little")
+                offset += 4
+                if rec_len <= 0 or offset + rec_len > len(data):
+                    break
+
+                if rec_type == 0x0001:
+                    wrm_xml = data[offset : offset + rec_len].decode("utf-16-le", errors="ignore")
+                    for kid_b64 in re.findall(r'<KID[^>]*\bVALUE="([A-Za-z0-9+/=]+)"', wrm_xml):
+                        try:
+                            kid_bytes = base64.b64decode(kid_b64 + "==")
+                        except Exception:
+                            continue
+                        if len(kid_bytes) < 16:
+                            continue
+                        hex_kid = (
+                            kid_bytes[3::-1].hex()
+                            + kid_bytes[5:3:-1].hex()
+                            + kid_bytes[7:5:-1].hex()
+                            + kid_bytes[8:10].hex()
+                            + kid_bytes[10:16].hex()
+                        )
+                        if hex_kid not in kids:
+                            kids.append(hex_kid)
+
+                    # Fallback: the redundant <KID>base64</KID> element body -- only
+                    # useful when no VALUE-attribute form was present at all.
+                    if not kids:
+                        m = re.search(r"<KID[^>]*>([A-Za-z0-9+/=]+)</KID>", wrm_xml)
+                        if m:
+                            try:
+                                kid_bytes = base64.b64decode(m.group(1).strip())
+                                if len(kid_bytes) == 16:
+                                    b = kid_bytes
+                                    kids.append(
+                                        f"{b[3]:02x}{b[2]:02x}{b[1]:02x}{b[0]:02x}"
+                                        f"{b[5]:02x}{b[4]:02x}{b[7]:02x}{b[6]:02x}" + b[8:16].hex()
+                                    )
+                            except Exception:
+                                pass
+
+                    if not kids:
+                        m = re.search(r'KeyID="([^"]+)"', wrm_xml)
+                        if m:
+                            kids.append(m.group(1).strip())
+
+                offset += rec_len
+
+        except Exception:
+            pass
+
+        return kids
+
+    @staticmethod
     def build_widevine_pssh_from_kid(kid_hex: str) -> str:
         """Synthesize minimal Widevine v0 PSSH box from KID hex."""
-        kid = (kid_hex or "").replace("-", "").lower()
-        if len(kid) != 32:
-            raise ValueError(f"KID must be 32 hex chars, got {len(kid)}: {kid_hex!r}")
+        from uuid import UUID
 
-        kid_bytes = bytes.fromhex(kid)
-        wv_system_id = bytes.fromhex("edef8ba979d64acea3c827dcd51d21ed")
-        data = b"\x12\x10" + kid_bytes
-        inner = b"\x00\x00\x00\x00" + wv_system_id + struct.pack(">I", len(data)) + data
-        box = struct.pack(">I", 8 + len(inner)) + b"pssh" + inner
-        return base64.b64encode(box).decode("ascii")
+        from pywidevine.pssh import PSSH
+
+        kid = normalize_kid(kid_hex)
+        pssh = PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[UUID(bytes=bytes.fromhex(kid))])
+        return pssh.dumps()
 
 
 KNOWN_DRM_SYSTEMS = {data[0]: data[1] for data in _SYSTEMS_DATA.values()}
@@ -154,9 +242,29 @@ class DRMType:
     DISPLAY["UNK"] = "Unknown"
 
     @classmethod
-    def from_hex(cls, hex_id: str) -> str:
-        """Return short code for bare hex system ID, or UNKNOWN."""
-        return cls.HEX_TO_CODE.get(hex_id.replace("-", "").lower(), cls.UNKNOWN)
+    def from_scheme(cls, scheme) -> str:
+        """Classify a DRM system from any scheme string"""
+        s = (scheme or "").lower()
+        if not s:
+            return cls.UNKNOWN
+
+        sd = s.replace("-", "")
+        if "widevine" in s or "edef8ba9" in sd:
+            return cls.WIDEVINE
+
+        if "playready" in s or "com.microsoft" in s or "9a04f079" in sd:
+            return cls.PLAYREADY
+
+        if "fairplay" in s or "com.apple" in s or "streamingkeydelivery" in s or "94ce86fb" in sd:
+            return cls.FAIRPLAY
+
+        if "clearkey" in s or "org.w3.clearkey" in s or "1077efec" in sd:
+            return cls.CLEARKEY
+
+        if "e2719d58" in sd:
+            return cls.CLEARKEY
+        
+        return cls.UNKNOWN
 
     @classmethod
     def display(cls, code: str) -> str:

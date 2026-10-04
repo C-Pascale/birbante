@@ -1,52 +1,77 @@
 # 13.03.26
 
+import logging
 import math
 import re
-import logging
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
-from urllib.parse import urljoin, urlparse, urlunparse, parse_qsl, urlencode
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 from rich.console import Console
 
+from VibraVid.core.manifest._utils import (
+    calc_base_url,
+    escape_bare_ampersands,
+    fast_urljoin,
+    fast_urljoin_auto,
+    is_simple_relative_ref,
+    save_raw_manifest,
+)
+from VibraVid.core.manifest.stream import DRMInfo, DRMType, Segment, Stream
+from VibraVid.core.utils.codec import (
+    AUDIO_EXTENSIONS,
+    SUBTITLE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    detect_stream_type,
+    get_codec_extension,
+    infer_video_range,
+)
+from VibraVid.core.utils.language import resolve_locale
 from VibraVid.utils import config_manager
 from VibraVid.utils.http_client import create_client, get_headers
-from VibraVid.core.manifest.stream import DRMInfo, Segment, Stream, DRMType
-from VibraVid.core.utils.language import resolve_locale
-from VibraVid.core.utils.codec import DV_CODEC_PREFIXES, detect_stream_type, get_codec_extension, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS
-from VibraVid.core.manifest._utils import calc_base_url, save_raw_manifest
-
 
 console = Console()
 logger = logging.getLogger(__name__)
+
 _NS = {
     "mpd": "urn:mpeg:dash:schema:mpd:2011",
     "cenc": "urn:mpeg:cenc:2013",
 }
-_SCHEME_DRM_MAP = {
-    DRMInfo.WIDEVINE_SYSTEM_ID: DRMType.WIDEVINE, "edef8ba9": DRMType.WIDEVINE, "widevine": DRMType.WIDEVINE,
-    DRMInfo.PLAYREADY_SYSTEM_ID: DRMType.PLAYREADY, "9a04f079": DRMType.PLAYREADY, "playready": DRMType.PLAYREADY, "com.microsoft": DRMType.PLAYREADY,
-    DRMInfo.FAIRPLAY_SYSTEM_ID:  DRMType.FAIRPLAY, "94ce86fb": DRMType.FAIRPLAY, "fairplay": DRMType.FAIRPLAY, "com.apple": DRMType.FAIRPLAY,
-}
 _TC_MAP = {
-    "1": "SDR", "6": "SDR", "7": "SDR", "13": "SDR", "14": "SDR", "15": "SDR",
-    "16": "PQ",   # SMPTE ST 2084 (HDR10 / Dolby Vision PQ)
-    "18": "HLG",  # ARIB STD-B67
+    "1": "SDR",
+    "6": "SDR",
+    "7": "SDR",
+    "13": "SDR",
+    "14": "SDR",
+    "15": "SDR",
+    "16": "PQ",
+    "18": "HLG",
 }
 _CP_HDR_HINT = {"9"}  # BT.2020 ColourPrimaries
 _FILE_EXT_WHITELIST = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS | SUBTITLE_EXTENSIONS | {".mpd", ".m4s", ".cmfv", ".cmfa"}
+
+# Ad detection
 _AD_PATH_RE = re.compile(r"(?:^|/)(?:ad|ads|advert|impression|preroll|midroll|postroll)(?:/|$)", re.IGNORECASE)
 _SEGMENT_TOKEN_RE = re.compile(r"\$(RepresentationID|Number|Time|Bandwidth)(?:%0?(\d+)d)?\$")
+DISABLE_AD_PERIOD_DETECTION = False
+_AD_MAX_DURATION_SECONDS = 31.0
+_AD_HOST_DENYLIST = frozenset({
+    "cf.emea-free.prd.media.max.com",
+})
 
 
-def _norm(v: Optional[str]) -> str:
+def _norm(v: str | None) -> str:
     return (v or "").strip().lower()
 
+def _first_not_none(*elements):
+    for el in elements:
+        if el is not None:
+            return el
+    return None
 
 def _stream_dedup_key(s: Stream):
-    """Return a stable key used to drop duplicate streams across repeated MPD periods."""
     sid = _norm(getattr(s, "id", ""))
     if sid and sid != "ext" and not sid.startswith("vid:"):
         return (s.type, "id", sid)
@@ -73,7 +98,7 @@ def _stream_dedup_key(s: Stream):
             bool(s.forced),
             bool(s.is_cc),
         )
-    
+
     return (
         s.type,
         _norm(s.language),
@@ -84,36 +109,57 @@ def _stream_dedup_key(s: Stream):
     )
 
 
-def _drm_hint_from_scheme(scheme_lower: str) -> Optional[str]:
-    for fragment, dtype in _SCHEME_DRM_MAP.items():
-        if fragment in scheme_lower:
-            return dtype
+def _is_compatible_stream(existing: Stream, new: Stream) -> bool:
+    """Guard against a provider reusing a Representation @id across Periods for a
+    genuinely different rendition. Only treat two id-matching Periods as the same logical
+    track when they actually look like the same rendition; otherwise a naive
+    id-only merge silently splices mismatched video resolutions or audio codecs
+    into one "track", corrupting playback partway through."""
+    if existing.type != new.type:
+        return False
+    if existing.type == "video":
+        return (int(existing.width or 0), int(existing.height or 0)) == (int(new.width or 0), int(new.height or 0)) and _norm(
+            existing.codecs
+        ).split(".")[0] == _norm(new.codecs).split(".")[0]
+    if existing.type == "audio":
+        return _norm(existing.language) == _norm(new.language) and _norm(existing.codecs).split(".")[0] == _norm(new.codecs).split(".")[0]
+    return True
+
+
+def _rendition_key(s: Stream):
+    """Identify a video/audio Representation by its rendition characteristics alone, ignoring @id."""
+    if s.type == "video":
+        return (s.type, _norm(s.codecs).split(".")[0], int(s.width or 0), int(s.height or 0), int(s.bitrate or 0))
+    if s.type == "audio":
+        return (
+            s.type,
+            _norm(s.language),
+            _norm(s.codecs).split(".")[0],
+            _norm(s.channels),
+            int(s.sample_rate or 0),
+            int(s.bitrate or 0),
+        )
     return None
 
 
+def _drm_hint_from_scheme(scheme_lower: str) -> str | None:
+    result = DRMType.from_scheme(scheme_lower)
+    return result if result != DRMType.UNKNOWN else None
+
+
 def _video_range_from_codecs(codecs: str) -> str:
-    """Infer HDR type from codec string prefix."""
-    c = (codecs or "").lower()
-    for prefix in DV_CODEC_PREFIXES:
-        if c.startswith(prefix) or f",{prefix}" in c:
-            return "DV"
-    if re.search(r"hvc1\.2\.|hev1\.2\.", c):
-        return "HDR10"
-    if re.search(r"hvc1\.8\.|hev1\.8\.", c):
-        return "HDR10"
-    if re.search(r"av01\.[12]\.", c):
-        return "HDR10"
-    return ""
+    return infer_video_range(codecs)
 
 
-def _is_ad_period(period_url: str, period_element) -> bool:
-    """Check if a period is advertisement content.
-    
-    Advertisement periods typically:
-    - Have "/ad/" in their base URL (e.g., https://.../ad/ixmedia/encoding-xxx/)
-    - Have no content protection (DRM)
-    """
+def _is_ad_period(
+    period_url: str,
+    period_element,
+    has_thumbnail: bool = False,
+    thumbnail_convention_active: bool = False,
+    period_duration: float = 0.0,
+) -> bool:
     url_is_ad = bool(_AD_PATH_RE.search(period_url or ""))
+    host_is_ad = (urlparse(period_url or "").hostname or "").lower() in _AD_HOST_DENYLIST
     has_drm = period_element.find(".//mpd:ContentProtection", _NS) is not None
 
     xlink_actuate = ""
@@ -126,15 +172,20 @@ def _is_ad_period(period_url: str, period_element) -> bool:
     asset_text = (asset_identifier.text or "").strip().lower() if asset_identifier is not None else ""
     asset_is_ad = any(token in asset_text for token in ("ad", "advert", "impression", "preroll", "midroll", "postroll"))
     xlink_is_ad = xlink_actuate == "onload"
-    logger.debug(f"_is_ad_period | url={period_url} | url_ad={url_is_ad} | xlink_onload={xlink_is_ad} | asset_ad={asset_is_ad} | has_drm={has_drm}")
-    
-    if (url_is_ad or xlink_is_ad or asset_is_ad) and not has_drm:
+    thumbnail_is_ad = thumbnail_convention_active and not has_thumbnail and period_duration <= _AD_MAX_DURATION_SECONDS
+
+    logger.debug(
+        f"_is_ad_period | url={period_url} | url_ad={url_is_ad} | host_ad={host_is_ad} | xlink_onload={xlink_is_ad} "
+        f"| asset_ad={asset_is_ad} | has_drm={has_drm} | thumbnail_convention={thumbnail_convention_active} "
+        f"| has_thumbnail={has_thumbnail} | duration={period_duration:.1f}s | thumbnail_ad={thumbnail_is_ad}"
+    )
+
+    if (url_is_ad or host_is_ad or xlink_is_ad or asset_is_ad) and not has_drm:
         return True
-    return False
+    return thumbnail_is_ad
 
 
 def _is_file_url(url: str) -> bool:
-    """Best-effort detection for URLs that point to a file instead of a directory."""
     try:
         path = (urlparse(url).path or "").rstrip("/")
         tail = path.rsplit("/", 1)[-1]
@@ -149,61 +200,81 @@ def _is_file_url(url: str) -> bool:
         return False
 
 
-
 class DashParser:
-    def __init__(self, mpd_url: str, headers: Dict[str, str] = None, provided_kid: str = None, content: Optional[str] = None, quiet: bool = False):
+    def __init__(
+        self,
+        mpd_url: str,
+        headers: dict[str, str] = None,
+        provided_kid: str = None,
+        content: str | None = None,
+        quiet: bool = False,
+    ):
         self.mpd_url = mpd_url
         self.headers = headers or {}
         self.provided_kid = provided_kid
         self.quiet = quiet
         self._injected = content
-        self.raw_content: Optional[str] = content
-        self._root: Optional[ET.Element] = None
+        self.raw_content: str | None = content
+        self._root: ET.Element | None = None
         self._base_url = self._calc_base_url(mpd_url)
         self._mpd_query: str = urlparse(mpd_url).query if mpd_url else ""
+        self._mpd_query_suffix: str = self._compute_query_suffix(self._mpd_query)
         self._uses_range_split: bool = False
         self._manifest_is_live: bool = False
 
     @staticmethod
     def _calc_base_url(url: str) -> str:
         return calc_base_url(url)
-    
+
     # Query keys that route a request to the MANIFEST or carry MPD session context.
-    _MANIFEST_ONLY_QUERY_KEYS = frozenset({
-        "ismaster", "rtype", "ctx", "ps", "pid", "reg",
-    })
+    _MANIFEST_ONLY_QUERY_KEYS = frozenset(
+        {
+            "ismaster",
+            "rtype",
+            "ctx",
+            "ps",
+            "pid",
+            "reg",
+        }
+    )
 
     @classmethod
-    def _inherit_query(cls, segment_url: str, source_query: str) -> str:
+    def _compute_query_suffix(cls, source_query: str) -> str:
         """
-        Append *source_query* to *segment_url* if the segment has no query string of its own.
-        This propagates auth tokens (e.g. dazn-token) from the MPD URL to every generated segment URL.
-        """
+        Resolve *source_query* (the MPD URL's own query string) into the
+        exact suffix that should be appended to segment URLs lacking their
+        own query"""
         if not source_query:
-            return segment_url
-        p = urlparse(segment_url)
-        if p.query:
-            # Segment already has its own query — do not touch it
-            return segment_url
+            return ""
 
-        filtered = [
-            (k, v) for k, v in parse_qsl(source_query, keep_blank_values=True)
-            if k.lower() not in cls._MANIFEST_ONLY_QUERY_KEYS
-        ]
+        all_pairs = parse_qsl(source_query, keep_blank_values=True)
+        filtered = [(k, v) for k, v in all_pairs if k.lower() not in cls._MANIFEST_ONLY_QUERY_KEYS]
         if not filtered:
-            return segment_url
+            return ""
 
         # Preserve the original raw encoding when no key was stripped
-        if len(filtered) == len(parse_qsl(source_query, keep_blank_values=True)):
-            return urlunparse(p._replace(query=source_query))
-        return urlunparse(p._replace(query=urlencode(filtered)))
+        if len(filtered) == len(all_pairs):
+            return source_query
+        return urlencode(filtered)
+
+    @staticmethod
+    def _inherit_query(segment_url: str, query_suffix: str) -> str:
+        """Append the precomputed *query_suffix* (see ``_compute_query_suffix``)"""
+        if not query_suffix:
+            return segment_url
+        if "?" in segment_url:
+            return segment_url
+        return f"{segment_url}?{query_suffix}"
 
     def fetch_manifest(self) -> bool:
+        start_parsing_time = time.time()
+
         if self._injected:
             self.raw_content = self._injected
             try:
-                self._root = ET.fromstring(self.raw_content)
+                self._root = ET.fromstring(escape_bare_ampersands(self.raw_content))
                 self._resolve_base_url()
+                logger.info(f"DashParser: injected XML parsed in {time.time() - start_parsing_time:.2f}s")
                 return True
             except ET.ParseError as exc:
                 logger.error(f"DashParser: injected XML parse error: {exc}")
@@ -212,11 +283,13 @@ class DashParser:
         if self.mpd_url.startswith("file://"):
             try:
                 from urllib.request import url2pathname
+
                 local_path = Path(url2pathname(urlparse(self.mpd_url).path))
                 self.raw_content = local_path.read_text(encoding="utf-8")
                 self._base_url = local_path.parent.as_uri() + "/"
-                self._root = ET.fromstring(self.raw_content)
+                self._root = ET.fromstring(escape_bare_ampersands(self.raw_content))
                 self._resolve_base_url()
+                logger.info(f"DashParser: local file read and parsed successfully in {time.time() - start_parsing_time:.2f}s")
                 return True
             except Exception as exc:
                 console.print(f"[red]Failed to read local DASH manifest: {exc}.")
@@ -231,62 +304,89 @@ class DashParser:
                 r = c.get(self.mpd_url)
                 r.raise_for_status()
                 self.raw_content = r.text
-            self._root = ET.fromstring(self.raw_content)
+                effective_url = str(r.url)
+
+            # The manifest host may 302 to a session/edge-specific CDN node --
+            # resolve against that final host before an explicit <BaseURL> (if
+            # any) is applied on top of it in _resolve_base_url().
+            if effective_url and effective_url != self.mpd_url:
+                self._base_url = self._calc_base_url(effective_url)
+
+            self._root = ET.fromstring(escape_bare_ampersands(self.raw_content))
             self._resolve_base_url()
+            logger.info(f"DashParser: fetched and parsed MPD in {time.time() - start_parsing_time:.2f}s")
             return True
         except Exception as exc:
             console.print(f"[red]Error fetching/parsing MPD manifest: {exc}[/red]")
             logger.error(f"DashParser: fetch/parse failed: {exc}")
             return False
-        
-    @property
-    def live_meta(self) -> Dict:
-        """
-        Return live-scheduling metadata for dynamic MPDs.
 
-        Consumed by ``download_live.py`` to drive the poll loop without touching the private ``_root`` attribute directly.
-        """
+    @property
+    def live_meta(self) -> dict:
+        """Return live-scheduling metadata for dynamic MPDs."""
         if self._root is None:
             return {"min_update_period": 4.0, "is_ended": True, "availability_start_time": ""}
-        
+
         mpd_type = (self._root.get("type") or "dynamic").strip().lower()
         raw_period = self._root.get("minimumUpdatePeriod", "")
         upd = self._parse_iso_duration(raw_period)
-        return {"min_update_period": upd if upd > 0 else 4.0, "is_ended": mpd_type == "static", "availability_start_time": self._root.get("availabilityStartTime", "")}
+
+        return {
+            "min_update_period": upd if upd > 0 else 4.0,
+            "is_ended": mpd_type == "static",
+            "availability_start_time": self._root.get("availabilityStartTime", ""),
+        }
 
     def save_raw(self, directory: Path) -> Path:
         return save_raw_manifest(self.raw_content, directory, "raw.mpd")
 
-    def parse_streams(self) -> List[Stream]:
+    def parse_streams(self) -> list[Stream]:
         if self._root is None:
             return []
 
         # Determine if MPD is dynamic (live)
         mpd_type = (self._root.get("type") or "").strip().lower()
-        manifest_is_live = (mpd_type == "dynamic")
+        manifest_is_live = mpd_type == "dynamic"
         self._manifest_is_live = manifest_is_live
 
-        streams: List[Stream] = []
+        streams: list[Stream] = []
         dur_str = self._root.get("mediaPresentationDuration", "")
         global_duration = self._parse_iso_duration(dur_str)
 
         all_periods = self._root.findall("mpd:Period", _NS)
         global_seen_keys: set = set()
+        period_durations: dict[int, float] = {}
+        duplicate_source_periods: set = set()
 
         # Reset range-split tracking
         self._uses_range_split = False
 
+        def _period_has_thumbnail(period_element) -> bool:
+            return any(
+                "image" in (a.get("contentType") or a.get("mimeType") or "").lower()
+                for a in period_element.findall("mpd:AdaptationSet", _NS)
+            )
+
+        thumbnail_convention_active = any(_period_has_thumbnail(p) for p in all_periods)
+
         for period_idx, period in enumerate(all_periods):
             period_base_url = self._resolve_element_base_url(period, self._base_url)
-            if _is_ad_period(period_base_url, period):
+            period_duration = self._parse_iso_duration(period.get("duration", dur_str))
+            if not DISABLE_AD_PERIOD_DETECTION and _is_ad_period(
+                period_base_url,
+                period,
+                has_thumbnail=_period_has_thumbnail(period),
+                thumbnail_convention_active=thumbnail_convention_active,
+                period_duration=period_duration,
+            ):
                 logger.info(f"DASH period skipped (advertisement) | period={period_idx} url={period_base_url}")
                 continue
 
+            period_durations[period_idx] = period_duration
             period_start = self._parse_iso_duration(period.get("start", ""))
-            period_duration = self._parse_iso_duration(period.get("duration", dur_str))
             period_seen_keys: set = set()
 
-            for adapt_idx, adapt in enumerate(period.findall("mpd:AdaptationSet", _NS)):
+            for _adapt_idx, adapt in enumerate(period.findall("mpd:AdaptationSet", _NS)):
                 adapt_base_url = self._resolve_element_base_url(adapt, period_base_url)
                 mime = (adapt.get("contentType") or adapt.get("mimeType") or "").lower()
 
@@ -299,11 +399,9 @@ class DashParser:
                 elif "image" in mime:
                     continue
                 else:
-                    # Last-resort: codec-based detection via codec.py constants
                     first_rep = adapt.find(".//mpd:Representation", _NS)
                     codecs_hint = (
-                        (first_rep.get("codecs") or adapt.get("codecs") or "").lower()
-                        if first_rep is not None else ""
+                        (first_rep.get("codecs") or adapt.get("codecs") or "").lower() if first_rep is not None else ""
                     )
                     stype = detect_stream_type(codecs_hint)
                     if not stype:
@@ -318,10 +416,27 @@ class DashParser:
                     if "/ad/" in rep_base_url.lower() and not adapt_drm.is_encrypted():
                         logger.info(f"DASH stream skipped (advertisement) | id={rep_id!r} period={period_idx} url={rep_base_url}")
                         continue
-                    
-                    s = self._parse_representation(rep, adapt, stype, adapt_drm, global_duration or period_duration, period_start, adapt_base_url)
+
+                    s = self._parse_representation(
+                        rep, 
+                        adapt, 
+                        stype, 
+                        adapt_drm, 
+                        global_duration or period_duration, 
+                        period_start, 
+                        adapt_base_url,
+                        period_duration=period_duration,
+                    )
                     if s is None:
                         continue
+
+                    # Tag every segment with its Period so the downloader can process
+                    # multi-period tracks (distinct source files / mixed clear+encrypted
+                    # per Period) one Period at a time instead of blindly concatenating.
+                    period_encrypted = bool(s.drm and s.drm.is_encrypted())
+                    for seg in s.segments:
+                        seg.period_idx = period_idx
+                        seg.encrypted = period_encrypted
 
                     dedup_key = _stream_dedup_key(s)
 
@@ -332,18 +447,131 @@ class DashParser:
 
                     period_seen_keys.add(dedup_key)
 
+                    matched_stream = None
                     if dedup_key in global_seen_keys:
-                        logger.debug(f"DASH stream extended (multi-period) | id={rep_id!r} period={period_idx} lang={s.language} bw={s.bitrate}")
                         for existing_stream in streams:
-                            if _stream_dedup_key(existing_stream) == dedup_key:
-                                existing_stream.segments.extend(s.segments)
+                            if _stream_dedup_key(existing_stream) == dedup_key and _is_compatible_stream(existing_stream, s):
+                                matched_stream = existing_stream
                                 break
+
+                    if matched_stream is None and stype in ("video", "audio"):
+                        rendition_key = _rendition_key(s)
+                        if rendition_key is not None:
+                            for existing_stream in streams:
+                                if existing_stream is s or existing_stream.type != stype:
+                                    continue
+
+                                if _rendition_key(existing_stream) != rendition_key:
+                                    continue
+                                
+                                # Only bridge a Period boundary this way, not two
+                                # different Representations that happen to share a
+                                # rendition within the same Period.
+                                existing_max_period = max(
+                                    (sg.period_idx for sg in existing_stream.segments), default=-1
+                                )
+                                if existing_max_period < period_idx:
+                                    matched_stream = existing_stream
+                                    break
+
+                    if matched_stream is not None:
+                        # Some SSAI/CDN manifests hand a distinct URL per Period to what
+                        # is, on the wire, the exact same media segment (a provider-side
+                        # bug -- seen e.g. with SegmentBase byte-range representations
+                        # reused verbatim across several Period entries). Downloading and
+                        # decrypting that content again per Period would just duplicate
+                        # it N times and desync the track. Only drop a Period whole: if
+                        # every one of its media segments already showed up in an earlier
+                        # Period it's a full duplicate; dropping individual segments would
+                        # leave the survivors with gaps and produce a broken merged file.
+                        new_media = [sg for sg in s.segments if sg.seg_type == "media"]
+                        existing_media_urls = {sg.url for sg in matched_stream.segments if sg.seg_type == "media"}
+                        is_full_duplicate = bool(new_media) and all(sg.url in existing_media_urls for sg in new_media)
+
+                        if is_full_duplicate:
+                            new_urls = {sg.url for sg in new_media}
+                            source_period_idx = next(
+                                (
+                                    sg.period_idx
+                                    for sg in matched_stream.segments
+                                    if sg.seg_type == "media" and sg.url in new_urls
+                                ),
+                                None,
+                            )
+                            if source_period_idx is not None:
+                                duplicate_source_periods.add(source_period_idx)
+
+                            logger.debug(
+                                f"DASH stream Period {period_idx} is a full duplicate of an earlier Period "
+                                f"(same {len(new_media)} media URL(s)) -- skipped | id={rep_id!r}"
+                            )
+                        else:
+                            logger.debug(f"DASH stream extended (multi-period) | id={rep_id!r} period={period_idx} lang={s.language} bw={s.bitrate}")
+                            matched_stream.segments.extend(s.segments)
+
+                        # A later Period may be encrypted while the first (e.g. a
+                        # clear intro) was not: adopt the encrypted DRM so keys are
+                        # fetched and the encrypted Period actually gets decrypted.
+                        # Also handle key rotation: merge KIDs/PSSHs when both
+                        # Periods carry DRM but with different keys.
+                        if period_encrypted:
+                            if not matched_stream.drm.is_encrypted():
+                                matched_stream.drm = s.drm
+                            else:
+                                for kid in s.drm.get_all_kids():
+                                    matched_stream.drm.set_kid(kid)
+
+                                for dtype in s.drm.get_all_drm_types():
+                                    pssh = s.drm.get_pssh_for(dtype)
+                                    if pssh:
+                                        matched_stream.drm.set_pssh(pssh, drm_type_hint=dtype)
+
+                                if s.drm.method and not matched_stream.drm.method:
+                                    matched_stream.drm.method = s.drm.method
+
                         continue
+
+                    if dedup_key in global_seen_keys:
+                        # id collides with an already-seen stream's dedup key, but the
+                        # actual rendition (resolution/codec for video, codec for audio)
+                        # doesn't match -- the provider reused the Representation @id for
+                        # a genuinely different rendition in this Period (seen with SSAI ad
+                        # Periods reusing the content ladder's ids for unrelated
+                        # resolutions/codecs). Register it as its own track instead of
+                        # corrupting the existing one.
+                        logger.debug(
+                            f"DASH stream id={rep_id!r} period={period_idx} reuses an id already seen for a "
+                            f"different rendition (res/codec mismatch) -- treating as a separate stream"
+                        )
 
                     global_seen_keys.add(dedup_key)
                     streams.append(s)
                     if not self.quiet:
-                        logger.info(f"DASH add | {s}")
+                        logger.info(f"{s}")
+
+        # A Period that turns out to be the source of a byte-identical duplicate
+        # elsewhere in the manifest (already detected above) is itself almost
+        # always an SSAI ad -- the same creative just gets stitched in more than
+        # once. _is_ad_period() can't catch these when the manifest carries none
+        # of its usual signals (no "ad" in the URL, no xlink, no AssetIdentifier),
+        # so drop the surviving first instance too when it's short enough to be a
+        # spot rather than legitimate repeated content.
+        ad_period_idxs = {
+            p for p in duplicate_source_periods if 0 < period_durations.get(p, 0.0) <= _AD_MAX_DURATION_SECONDS
+        }
+        if ad_period_idxs:
+            logger.info(f"DASH periods identified as advertisement (source of a duplicated Period elsewhere in the manifest): {sorted(ad_period_idxs)}")
+            kept_streams: list[Stream] = []
+            for st in streams:
+                before = len(st.segments)
+                st.segments = [sg for sg in st.segments if sg.period_idx not in ad_period_idxs]
+                if len(st.segments) != before:
+                    logger.debug(f"DASH stream {st.id!r}: dropped {before - len(st.segments)} segment(s) from ad period(s)")
+                if st.segments:
+                    kept_streams.append(st)
+                else:
+                    logger.debug(f"DASH stream dropped entirely (only had ad-period segments) | id={st.id!r} type={st.type}")
+            streams = kept_streams
 
         if manifest_is_live:
             for s in streams:
@@ -356,7 +584,7 @@ class DashParser:
 
         return streams
 
-    def _parse_representation(self, rep, adapt, stype, adapt_drm, global_dur, period_start, base_url):
+    def _parse_representation(self, rep, adapt, stype, adapt_drm, global_dur, period_start, base_url, period_duration=0.0):
         rep_id = rep.get("id", "")
         bandwidth = int(rep.get("bandwidth", 0))
         avg_bw = int(rep.get("averageBandwidth", 0)) or int(adapt.get("averageBandwidth", 0))
@@ -371,7 +599,7 @@ class DashParser:
         if role_el is not None:
             s.role = role_el.get("value", "main")
 
-        label_el = rep.find("mpd:Label", _NS) or adapt.find("mpd:Label", _NS)
+        label_el = _first_not_none(rep.find("mpd:Label", _NS), adapt.find("mpd:Label", _NS))
         if label_el is not None and label_el.text:
             s.label = label_el.text.strip()
 
@@ -382,8 +610,9 @@ class DashParser:
         elif stype == "subtitle":
             self._parse_subtitle_fields(rep, adapt, s)
 
-        # DRM: rep overrides adapt; merge when both present
-        rep_drm = self._extract_drm(rep)
+        # DRM: rep overrides adapt; merge when both present.
+        rep_has_cp = rep.find(".//mpd:ContentProtection", _NS) is not None
+        rep_drm = self._extract_drm(rep) if rep_has_cp else DRMInfo()
         if rep_drm.is_encrypted() and adapt_drm.is_encrypted():
             for dtype, pssh in adapt_drm._pssh_by_type.items():
                 if dtype not in rep_drm._pssh_by_type:
@@ -392,22 +621,28 @@ class DashParser:
             for kid in adapt_drm.get_all_kids():
                 rep_drm.set_kid(kid)
             s.drm = rep_drm
-        
+
         elif rep_drm.is_encrypted():
             s.drm = rep_drm
-        
+
         elif adapt_drm.is_encrypted():
             s.drm = adapt_drm
         else:
             s.drm = DRMInfo()
 
+        if s.drm.is_encrypted() and not s.drm.method:
+            # WebM CENC has no cbcs/cbc1/cens equivalent — only AES-CTR full/partitioned-sample
+            mime_hint = (rep.get("mimeType") or adapt.get("mimeType") or "").lower()
+            if "webm" in mime_hint:
+                s.drm.method = "cenc"
+
         # Segments: SegmentTemplate > SegmentList > BaseURL single-file
-        tmpl = rep.find("mpd:SegmentTemplate", _NS) or adapt.find("mpd:SegmentTemplate", _NS)
-        seg_list = rep.find("mpd:SegmentList", _NS) or adapt.find("mpd:SegmentList", _NS)
-        seg_base = rep.find("mpd:SegmentBase", _NS) or adapt.find("mpd:SegmentBase", _NS)
-        
+        tmpl = _first_not_none(rep.find("mpd:SegmentTemplate", _NS), adapt.find("mpd:SegmentTemplate", _NS))
+        seg_list = _first_not_none(rep.find("mpd:SegmentList", _NS), adapt.find("mpd:SegmentList", _NS))
+        seg_base = _first_not_none(rep.find("mpd:SegmentBase", _NS), adapt.find("mpd:SegmentBase", _NS))
+
         if tmpl is not None:
-            self._apply_segment_template(tmpl, rep_id, s, period_start, rep_base_url)
+            self._apply_segment_template(tmpl, rep_id, s, period_start, rep_base_url, period_duration=period_duration)
             s.supports_live_decryption = True  # True segments available
         elif seg_list is not None:
             self._apply_segment_list(seg_list, s, rep_base_url)
@@ -417,14 +652,14 @@ class DashParser:
             # Live decryption NOT suitable for range-split files (no true segments)
             s.supports_live_decryption = False
             self._uses_range_split = True
-            
+
             index_range = seg_base.get("indexRange", "")
             media_range = seg_base.find("mpd:Initialization", _NS)
             media_range = media_range.get("range", "") if media_range is not None else ""
-            
+
             if index_range or media_range:
                 logger.debug(f"DASH range-split detected for stream {rep_id!r}: indexRange={index_range!r}, mediaRange={media_range!r}. Live decryption disabled.")
-            
+
             # Get the media URL
             rep_base = rep.find("mpd:BaseURL", _NS)
             if rep_base is not None and rep_base.text:
@@ -435,7 +670,7 @@ class DashParser:
                     media_url = urljoin(rep_base_url, rep_rel)
             else:
                 media_url = rep_base_url.rstrip("/")
-            
+
             # Add ONLY the media segment (no explicit byte_range)
             # The downloader will detect single-file media and call _build_dash_ranged_segments()
             # which will split it into chunks automatically
@@ -452,7 +687,7 @@ class DashParser:
                 s.add_segment(Segment(media_url, 0, "media"))
             else:
                 s.add_segment(Segment(rep_base_url.rstrip("/"), 0, "media"))
-            
+
             # Single file without ranges might still work with live decryption if we split it
             # But safer to mark as False unless we know it's segmented
             s.supports_live_decryption = False
@@ -460,13 +695,15 @@ class DashParser:
         return s
 
     def _parse_video_fields(self, rep, adapt, s):
-        s.width = int(rep.get("width", 0))
-        s.height = int(rep.get("height", 0))
+        s.width = int(rep.get("width") or adapt.get("width") or 0)
+        s.height = int(rep.get("height") or adapt.get("height") or 0)
         s.resolution = f"{s.width}x{s.height}" if s.width and s.height else ""
         s.fps = rep.get("frameRate", adapt.get("frameRate", ""))
         s.codecs = rep.get("codecs") or adapt.get("codecs", "")
         s.scan_type = (rep.get("scanType") or adapt.get("scanType") or "").lower()
-        s.video_range = (self._extract_video_range(rep) or self._extract_video_range(adapt) or _video_range_from_codecs(s.codecs))
+        s.video_range = (
+            self._extract_video_range(rep) or self._extract_video_range(adapt) or _video_range_from_codecs(s.codecs)
+        )
 
     def _parse_audio_fields(self, rep, adapt, s):
         raw_lang = adapt.get("lang", "und")
@@ -483,7 +720,7 @@ class DashParser:
             s.channels = rep.get("audioChannelConfiguration", adapt.get("audioChannelConfiguration", ""))
 
         # Sample rate: element first, then attribute (space-sep → take last/highest)
-        sr_el = rep.find("mpd:AudioSamplingRate", _NS) or adapt.find("mpd:AudioSamplingRate", _NS)
+        sr_el = _first_not_none(rep.find("mpd:AudioSamplingRate", _NS), adapt.find("mpd:AudioSamplingRate", _NS))
         if sr_el is not None and sr_el.text:
             try:
                 s.sample_rate = int(sr_el.text.strip().split()[0])
@@ -504,11 +741,11 @@ class DashParser:
         s.language = raw_lang
         s.resolved_language = resolve_locale(raw_lang)
         s.codecs = rep.get("codecs") or adapt.get("codecs", "")
- 
+
         # ── Detect subtitle container format from mimeType ────────────────────
         # Priority: Representation mimeType > AdaptationSet mimeType > codecs
         mime_raw = (rep.get("mimeType") or adapt.get("mimeType") or adapt.get("contentType") or "").lower().strip()
- 
+
         # Map known MIME types / codec strings to a clean format token
         _MIME_TO_FMT = {
             "text/vtt": "vtt",
@@ -523,40 +760,40 @@ class DashParser:
         if fmt is None:
             codec_lc = (s.codecs or "").lower().strip()
             fmt = get_codec_extension(codec_lc, default="vtt")
- 
+
         # Pure text/vtt streams that carry ".vtt" segments but no codec string
         if not fmt and "vtt" in mime_raw:
             fmt = "vtt"
         if not fmt and "ttml" in mime_raw:
             fmt = "ttml"
- 
+
         # Default for unknown DASH text streams
         if not fmt:
             fmt = "vtt"
- 
+
         # wvtt is a special case: WebVTT packaged inside fMP4
         if fmt == "wvtt" or (s.codecs or "").lower().strip() == "wvtt":
             s.is_wvtt_mp4 = True
             fmt = "wvtt"
             logger.debug(f"DashParser: subtitle id={s.id!r} lang={raw_lang!r} flagged as wvtt-mp4")
- 
+
         s.format = fmt
- 
+
         # ── Roles / flags ─────────────────────────────────────────────────────
         role_values = {el.get("value", "").lower() for el in adapt.findall(".//mpd:Role", _NS)}
         if "forced-subtitle" in role_values or "forced_subtitle" in role_values:
             s.forced = True
-        
+
         if "caption" in role_values or "captions" in role_values:
             s.is_cc = True
- 
+
         s.is_sdh = self._is_accessibility_sdh(adapt)
- 
+
         if s.forced and not s.name:
             s.name = f"{s.language} [Forced]"
         elif s.is_cc and not s.name:
             s.name = f"{s.language} [CC]"
-    
+
     def _extract_video_range(self, element) -> str:
         tc_value = None
         cp_value = None
@@ -566,26 +803,28 @@ class DashParser:
                 value = (prop.get("value") or "").strip()
                 if "dolbyvision" in scheme or "dolby" in scheme:
                     return "DV"
-                
+
+                if "hdr10-plus" in scheme or "hdr10plus" in scheme:
+                    return "HDR10+"
+
                 val_up = value.upper()
-                if val_up in ("HDR10", "HLG", "PQ", "HDR", "DV"):
+                if val_up in ("HDR10", "HDR10+", "HLG", "PQ", "HDR", "DV"):
                     return val_up
-                
+
                 if "transfercharacteristics" in scheme:
                     tc_value = value
 
                 if "colourprimaries" in scheme or "colorprimaries" in scheme:
                     cp_value = value
-            
+
         if tc_value and tc_value in _TC_MAP:
             vr = _TC_MAP[tc_value]
             return vr if vr != "SDR" else ""
         if cp_value in _CP_HDR_HINT:
             return "HDR10"
-        
+
         return ""
 
-    
     def _is_accessibility_sdh(self, element) -> bool:
         for acc in element.findall(".//mpd:Accessibility", _NS):
             scheme = (acc.get("schemeIdUri") or "").lower()
@@ -603,7 +842,7 @@ class DashParser:
         for cp in element.findall(".//mpd:ContentProtection", _NS):
             scheme = (cp.get("schemeIdUri") or "").lower()
             info.set_method(scheme)
-            
+
             # Also check the `value` attribute for encryption mode (e.g. value="cbcs")
             # when schemeIdUri is the generic mp4protection URI.
             cp_value = (cp.get("value") or "").lower()
@@ -611,22 +850,22 @@ class DashParser:
                 info.method = cp_value
 
             drm_hint = _drm_hint_from_scheme(scheme)
-            
+
             # Try to find PSSH in multiple locations:
             # 1. cenc:pssh
             pssh_el = cp.find(".//cenc:pssh", _NS)
-            
+
             # 2. mpd:pssh
             if pssh_el is None:
                 pssh_el = cp.find("mpd:pssh", _NS)
-            
+
             # 3. direct child pssh without namespace
             if pssh_el is None:
                 pssh_el = cp.find("pssh")
-            
+
             if pssh_el is not None and pssh_el.text:
                 info.set_pssh(pssh_el.text.strip(), drm_type_hint=drm_hint)
-            
+
             # PlayReady specific: check for <pro> element
             _MSPR_NS = "urn:microsoft:playready"
             pro_el = cp.find(f"{{{_MSPR_NS}}}pro")
@@ -634,7 +873,7 @@ class DashParser:
                 if not info.get_pssh_for(DRMType.PLAYREADY):
                     info.set_pssh(pro_el.text.strip(), drm_type_hint=DRMType.PLAYREADY)
                     logger.info("DashParser: PlayReady PSSH extracted from <pro> element")
-            
+
             # Extract KID from multiple possible attribute names
             for attr in ("{urn:mpeg:cenc:2013}default_KID", "cenc:default_KID", "default_KID"):
                 kid = cp.get(attr)
@@ -663,7 +902,7 @@ class DashParser:
     def _resolve_base_url(self) -> None:
         if self._root is None:
             return
-        
+
         base_el = self._root.find("mpd:BaseURL", _NS)
         if base_el is not None and base_el.text and base_el.text.strip():
             candidate = base_el.text.strip()
@@ -681,12 +920,14 @@ class DashParser:
             resolved = urljoin(parent_base, base_el.text.strip())
             if resolved.endswith("/") or not _is_file_url(resolved):
                 return resolved if resolved.endswith("/") else resolved + "/"
-            
+
             return resolved
         return parent_base
 
     @staticmethod
-    def _expand_segment_template_tokens(template: str, rep_id: str, bandwidth: int, number: Optional[int] = None, time_value: Optional[int] = None) -> str:
+    def _expand_segment_template_tokens(
+        template: str, rep_id: str, bandwidth: int, number: int | None = None, time_value: int | None = None
+    ) -> str:
         if not template:
             return ""
 
@@ -713,7 +954,7 @@ class DashParser:
                 if time_value is None:
                     return match.group(0)
                 value = str(int(time_value))
-                
+
             else:
                 return match.group(0)
 
@@ -724,11 +965,11 @@ class DashParser:
         expanded = _SEGMENT_TOKEN_RE.sub(_repl, escaped)
         return expanded.replace("__DASH_DOLLAR__", "$")
 
-    def _apply_segment_template(self, tmpl, rep_id, stream, period_start, base_url):
+    def _apply_segment_template(self, tmpl, rep_id, stream, period_start, base_url, period_duration=0.0):
         if "/ad/" in base_url.lower():
             logger.info(f"DashParser: segment skipped (ad path) | url={base_url}")
             return
-        
+
         init_tpl = tmpl.get("initialization", "")
         media_tpl = tmpl.get("media", "")
         start_num = int(tmpl.get("startNumber", 1))
@@ -744,20 +985,22 @@ class DashParser:
                 number=start_num,
                 time_value=start_time,
             )
-            stream.add_segment(Segment(
-                self._inherit_query(urljoin(base_url, init_url), self._mpd_query), 0, "init"
-            ))
+            stream.add_segment(
+                Segment(self._inherit_query(urljoin(base_url, init_url), self._mpd_query_suffix), 0, "init")
+            )
 
         timeline = tmpl.find(".//mpd:SegmentTimeline", _NS)
         if timeline is not None:
             seg_num = start_num
             current_time = start_time
+            ref_is_simple = is_simple_relative_ref(media_tpl)
+
             for s_el in timeline.findall("mpd:S", _NS):
                 t = s_el.get("t")
 
                 if t is not None:
                     current_time = int(t)
-                
+
                 d = int(s_el.get("d", 0))
                 r = int(s_el.get("r", 0))
 
@@ -771,12 +1014,17 @@ class DashParser:
                         time_value=current_time,
                     )
 
-                    stream.add_segment(Segment(
-                        self._inherit_query(urljoin(base_url, seg_url), self._mpd_query), seg_num, "media", duration=seg_dur_s
-                    ))
+                    stream.add_segment(
+                        Segment(
+                            self._inherit_query(fast_urljoin(base_url, seg_url, ref_is_simple), self._mpd_query_suffix),
+                            seg_num,
+                            "media",
+                            duration=seg_dur_s,
+                        )
+                    )
                     current_time += d
                     seg_num += 1
-            
+
         elif "$Number" in media_tpl:
             seg_duration = int(tmpl.get("duration", 0))
             if seg_duration <= 0:
@@ -791,21 +1039,34 @@ class DashParser:
                 first_num, last_num = live_window
                 number_iter = range(first_num, last_num + 1)
             else:
-                total_segments = math.ceil(stream.duration * timescale / seg_duration)
+                # Use this Period's own duration for the segment count, not the
+                # Stream's (which may hold the full multi-period presentation
+                # duration) -- each Period's SegmentTemplate starts numbering
+                # from startNumber again, so sizing off the total duration
+                # requests segments past what that Period actually has on the CDN.
+                effective_duration = period_duration or stream.duration
+                total_segments = math.ceil(effective_duration * timescale / seg_duration)
                 number_iter = range(start_num, start_num + total_segments)
 
             seg_dur_s = seg_duration / timescale if timescale > 0 else 0.0
+            ref_is_simple = is_simple_relative_ref(media_tpl)
             for i in number_iter:
                 seg_url = self._expand_segment_template_tokens(media_tpl, rep_id, bandwidth, number=i)
-                stream.add_segment(Segment(
-                    self._inherit_query(urljoin(base_url, seg_url), self._mpd_query), i, "media",
-                    duration=seg_dur_s,
-                ))
-        
+                stream.add_segment(
+                    Segment(
+                        self._inherit_query(fast_urljoin(base_url, seg_url, ref_is_simple), self._mpd_query_suffix),
+                        i,
+                        "media",
+                        duration=seg_dur_s,
+                    )
+                )
+
         elif "$Time" in media_tpl:
             logger.error("DashParser: SegmentTemplate $Time$ without SegmentTimeline — skipping")
 
-    def _estimate_live_number_window(self, seg_duration: int, timescale: int, start_num: int) -> Optional[tuple[int, int]]:
+    def _estimate_live_number_window(
+        self, seg_duration: int, timescale: int, start_num: int
+    ) -> tuple[int, int] | None:
         """Estimate a rolling window of $Number$ segments for dynamic MPDs without SegmentTimeline."""
         if self._root is None:
             return None
@@ -830,11 +1091,11 @@ class DashParser:
             window_count = max(3, int(math.ceil(buffer_depth / segment_seconds)) if buffer_depth > 0 else 3)
             first_num = max(start_num, current_number - window_count + 1)
             return first_num, max(first_num, current_number)
-        
+
         except Exception as exc:
             logger.error(f"DashParser: live window estimation failed: {exc}")
             return None
-    
+
     def _apply_segment_list(self, seg_list, stream, base_url):
         seg_urls = seg_list.findall("mpd:SegmentURL", _NS)
 
@@ -852,39 +1113,86 @@ class DashParser:
         if init_el is not None:
             src = init_el.get("sourceURL", "")
             if src:
-                stream.add_segment(Segment(self._inherit_query(urljoin(base_url, src), self._mpd_query), 0, "init"))
+                # A sourceURL may still carry a byte range:
+                # honour it, otherwise the whole multi-rep init file is fetched and
+                # the wrong (first/lowest) moov ends up describing the track.
+                init_range = init_el.get("range", "")
+                init_seg = Segment(
+                    self._inherit_query(urljoin(base_url, src), self._mpd_query_suffix),
+                    0,
+                    "init",
+                    byte_range=init_range,
+                )
+                init_seg.size = init_seg.range_size()
+                stream.add_segment(init_seg)
             else:
                 init_range = init_el.get("range", "")
                 if init_range:
-                    
                     # Close the gap between the init range and the first media range. That
                     # gap is usually a `sidx` index box the SegmentList doesn't list
                     parts = init_range.split("-")
-                    if len(parts) == 2 and parts[1].isdigit() and first_media_start is not None and int(parts[1]) + 1 < first_media_start:
+                    if (
+                        len(parts) == 2
+                        and parts[1].isdigit()
+                        and first_media_start is not None
+                        and int(parts[1]) + 1 < first_media_start
+                    ):
                         init_range = f"{parts[0]}-{first_media_start - 1}"
-                    stream.add_segment(Segment(self._inherit_query(base_url.rstrip("/"), self._mpd_query), 0, "init", byte_range=init_range))
+                    init_seg = Segment(
+                        self._inherit_query(base_url.rstrip("/"), self._mpd_query_suffix),
+                        0,
+                        "init",
+                        byte_range=init_range,
+                    )
+                    init_seg.size = init_seg.range_size()
+                    stream.add_segment(init_seg)
 
+        # Each mediaRange is the segment's exact byte length, so the stream's
+        # real (VBR) total is known up front instead of bandwidth x duration.
         for idx, seg_el in enumerate(seg_urls, start=1):
             media_url = seg_el.get("media", "")
+            media_range = seg_el.get("mediaRange", "")
             if media_url:
-                stream.add_segment(Segment(self._inherit_query(urljoin(base_url, media_url), self._mpd_query), idx, "media"))
-            else:
-                media_range = seg_el.get("mediaRange", "")
-                if media_range:
-                    stream.add_segment(Segment(self._inherit_query(base_url.rstrip("/"), self._mpd_query), idx, "media", byte_range=media_range))
+                # A SegmentURL can legally carry both attributes at once: the
+                # same "media" URL repeated across many SegmentURL entries
+                # (often with the same query string on every one), each
+                # naming its own byte-range slice via mediaRange. Dropping
+                # mediaRange here just because "media" is also present loses
+                # the per-segment range entirely, which downstream treats as
+                # one giant single-file resource -- the whole thing gets
+                # fetched instead of each small ranged slice.
+                seg = Segment(
+                    self._inherit_query(fast_urljoin_auto(base_url, media_url), self._mpd_query_suffix),
+                    idx,
+                    "media",
+                    byte_range=media_range,
+                )
+                seg.size = seg.range_size()
+                stream.add_segment(seg)
+            elif media_range:
+                seg = Segment(
+                    self._inherit_query(base_url.rstrip("/"), self._mpd_query_suffix),
+                    idx,
+                    "media",
+                    byte_range=media_range,
+                )
+                seg.size = seg.range_size()
+                stream.add_segment(seg)
 
     @staticmethod
     def _parse_iso_duration(s: str) -> float:
         if not s:
             return 0.0
         try:
-            m = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?", s)
+            m = re.match(r"P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?)?", s)
             if m:
-                return (
-                    int(m.group(1) or 0) * 3600
-                    + int(m.group(2) or 0) * 60
-                    + float(m.group(3) or 0)
-                )
+                years = int(m.group(1) or 0)
+                months = int(m.group(2) or 0)
+                days = int(m.group(3) or 0)
+                hours = int(m.group(4) or 0)
+                minutes = int(m.group(5) or 0)
+                seconds = float(m.group(6) or 0)
+                return years * 31536000 + months * 2592000 + days * 86400 + hours * 3600 + minutes * 60 + seconds
         except Exception:
             pass
         return 0.0

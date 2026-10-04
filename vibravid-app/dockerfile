@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.13-slim
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -15,24 +15,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd -r appuser && \
     useradd -r -g appuser -u 1000 -m -d /home/appuser -s /bin/bash appuser
 
-# Bento4 — official prebuilt release (x86_64 Linux)
-RUN BENTO4_VERSION="1-6-0-641" && \
-    BENTO4_DIR="Bento4-SDK-${BENTO4_VERSION}.x86_64-unknown-linux" && \
-    curl -fsSL "https://www.bok.net/Bento4/binaries/${BENTO4_DIR}.zip" -o /tmp/bento4.zip && \
-    unzip -q /tmp/bento4.zip -d /tmp/bento4 && \
-    mkdir -p /home/appuser/.local/bin/binary && \
-    cp /tmp/bento4/${BENTO4_DIR}/bin/mp4decrypt /home/appuser/.local/bin/binary/mp4decrypt && \
-    cp /tmp/bento4/${BENTO4_DIR}/bin/mp4dump    /home/appuser/.local/bin/binary/mp4dump && \
-    chmod 755 /home/appuser/.local/bin/binary/mp4decrypt \
-              /home/appuser/.local/bin/binary/mp4dump && \
-    rm -rf /tmp/bento4 /tmp/bento4.zip
-
-# Shaka Packager — official prebuilt release (x86_64 Linux)
-RUN SHAKA_VERSION="3.7.2" && \
-    curl -fsSL "https://github.com/shaka-project/shaka-packager/releases/download/v${SHAKA_VERSION}/packager-linux-x64" \
-         -o /home/appuser/.local/bin/binary/packager && \
-    chmod 755 /home/appuser/.local/bin/binary/packager
-
 # Docker CLI + Compose plugin — used by the in-app "Update now"
 RUN install -m 0755 -d /etc/apt/keyrings && \
     curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc && \
@@ -43,6 +25,9 @@ RUN install -m 0755 -d /etc/apt/keyrings && \
     apt-get install -y --no-install-recommends docker-ce-cli docker-compose-plugin && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
+
+# Binary directory — lazily-downloaded velora/flux land here at runtime
+RUN mkdir -p /home/appuser/.local/bin/binary
 
 # Fix ownership of the entire home directory before switching user
 RUN chown -R appuser:appuser /home/appuser/.local
@@ -55,6 +40,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY GUI/requirements.txt ./GUI/requirements.txt
 RUN pip install --no-cache-dir -r GUI/requirements.txt
+
+# Telegram bot deps (telethon/cryptg)
+COPY docker/telegram_bot/requirements.txt ./docker/telegram_bot/requirements.txt
+RUN pip install --no-cache-dir -r docker/telegram_bot/requirements.txt
 
 # Copy application code
 COPY . .
@@ -76,7 +65,7 @@ RUN mkdir -p /app/Video /app/logs /app/data /app/.cache \
     chmod -R 755 /app /home/appuser
 
 # Set environment variables
-ENV PYTHONPATH="/app:${PYTHONPATH}" \
+ENV PYTHONPATH=/app \
     HOME=/home/appuser \
     DJANGO_DB_DIR=/app/data \
     PYTHONUNBUFFERED=1
