@@ -1,0 +1,130 @@
+/* ==========================================================================
+   VibraVid UI — design tokens
+   Tutti i colori, i raggi, le ombre e i tempi vivono qui.
+   Il tema scuro è il default; quello chiaro si attiva con <html data-theme="light">
+   (lo imposta static/js/theme.js: segue il sistema oppure la scelta manuale).
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* ── Tipografia ───────────────────────────────────────────────────── */
+  --font-ui: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-display: "Sora", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* ── Superfici ────────────────────────────────────────────────────── */
+  --bg: #07080f;
+  --surface: rgba(255, 255, 255, 0.05);
+  --surface-2: rgba(255, 255, 255, 0.08);
+  --surface-solid: #12152b;
+  --topbar-bg: rgba(7, 8, 15, 0.72);
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.2);
+  --grid: rgba(255, 255, 255, 0.035);
+  --sheen: rgba(255, 255, 255, 0.09);
+
+  /* ── Testo ────────────────────────────────────────────────────────── */
+  --text: #eef0ff;
+  --text-2: #a7acce;
+  --text-3: #6f759a;
+  --on-accent: #ffffff;
+
+  /* ── Accenti ──────────────────────────────────────────────────────── */
+  --accent: #8b5cf6;
+  --accent-rgb: 139 92 246;
+  --accent-2: #22d3ee;
+  --accent-2-rgb: 34 211 238;
+  --grad: linear-gradient(120deg, #8b5cf6 0%, #6366f1 48%, #22d3ee 100%);
+  --grad-soft: linear-gradient(120deg, rgb(139 92 246 / 0.22), rgb(34 211 238 / 0.16));
+
+  /* ── Stati ────────────────────────────────────────────────────────── */
+  --success: #34d399;
+  --success-rgb: 52 211 153;
+  --warn: #fbbf24;
+  --warn-rgb: 251 191 36;
+  --danger: #fb7185;
+  --danger-rgb: 251 113 133;
+  --info: #60a5fa;
+  --info-rgb: 96 165 250;
+
+  /* ── Aurora (sfondo animato) ──────────────────────────────────────── */
+  --aurora-1: rgba(139, 92, 246, 0.34);
+  --aurora-2: rgba(34, 211, 238, 0.2);
+  --aurora-3: rgba(244, 114, 182, 0.16);
+
+  /* ── Forme ────────────────────────────────────────────────────────── */
+  --r-xs: 8px;
+  --r-sm: 12px;
+  --r-md: 16px;
+  --r-lg: 22px;
+  --r-xl: 28px;
+  --r-pill: 999px;
+
+  /* ── Ombre ────────────────────────────────────────────────────────── */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.25);
+  --shadow-md: 0 10px 30px -10px rgba(0, 0, 0, 0.55);
+  --shadow-lg: 0 24px 60px -20px rgba(0, 0, 0, 0.65);
+
+  /* ── Movimento ────────────────────────────────────────────────────── */
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --t-fast: 140ms;
+  --t: 260ms;
+  --t-slow: 520ms;
+
+  /* ── Misure di layout ─────────────────────────────────────────────── */
+  --header-h: 68px;
+  --side-w: 400px;
+  --dock-h: 0px;
+  --blur: 18px;
+}
+
+/* ── Tema chiaro ─────────────────────────────────────────────────────── */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f3f1fb;
+  --surface: rgba(255, 255, 255, 0.7);
+  --surface-2: rgba(255, 255, 255, 0.95);
+  --surface-solid: #ffffff;
+  --topbar-bg: rgba(243, 241, 251, 0.78);
+  --border: rgba(30, 27, 75, 0.1);
+  --border-strong: rgba(30, 27, 75, 0.22);
+  --grid: rgba(30, 27, 75, 0.05);
+  --sheen: rgba(255, 255, 255, 0.7);
+
+  --text: #17143a;
+  --text-2: #55527a;
+  --text-3: #8b88ad;
+
+  --accent: #7c3aed;
+  --accent-rgb: 124 58 237;
+  --accent-2: #0891b2;
+  --accent-2-rgb: 8 145 178;
+  --grad: linear-gradient(120deg, #7c3aed 0%, #6366f1 48%, #06b6d4 100%);
+  --grad-soft: linear-gradient(120deg, rgb(124 58 237 / 0.12), rgb(6 182 212 / 0.1));
+
+  --success: #059669;
+  --success-rgb: 5 150 105;
+  --warn: #d97706;
+  --warn-rgb: 217 119 6;
+  --danger: #e11d48;
+  --danger-rgb: 225 29 72;
+  --info: #2563eb;
+  --info-rgb: 37 99 235;
+
+  --aurora-1: rgba(139, 92, 246, 0.26);
+  --aurora-2: rgba(34, 211, 238, 0.22);
+  --aurora-3: rgba(244, 114, 182, 0.2);
+
+  --shadow-sm: 0 2px 8px rgba(30, 27, 75, 0.08);
+  --shadow-md: 0 12px 32px -12px rgba(30, 27, 75, 0.25);
+  --shadow-lg: 0 28px 60px -24px rgba(30, 27, 75, 0.35);
+}
+
+/* ── Su mobile compare la "dock" dei download in basso ───────────────── */
+@media (max-width: 1023.98px) {
+  :root { --dock-h: 0px; }
+  body.has-jobs { --dock-h: 72px; }
+}

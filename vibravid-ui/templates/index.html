@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="it" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#07080f">
+  <title>VibraVid</title>
+  <link rel="icon" type="image/svg+xml" href="{{ asset('img/favicon.svg') }}">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Sora:wght@600;700;800&display=swap">
+
+  <link rel="stylesheet" href="{{ asset('css/tokens.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/base.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/layout.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/animations.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/components.css') }}">
+
+  <!-- Sincrono: applica il tema prima del primo paint -->
+  <script src="{{ asset('js/theme.js') }}"></script>
+</head>
+<body>
+
+<div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+
+<div class="app">
+
+  <!-- ───────────── Topbar ───────────── -->
+  <header class="topbar">
+    <a class="brand" href="/" id="brand" aria-label="VibraVid, torna alla ricerca">
+      <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+        <defs><linearGradient id="bm-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b5cf6"/><stop offset=".5" stop-color="#6366f1"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs>
+        <rect width="64" height="64" rx="18" fill="url(#bm-g)"/>
+        <path d="M20 22l12 22 12-22" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>VibraVid</span>
+      <small>STATION</small>
+    </a>
+
+    <div class="topbar-spacer"></div>
+
+    <div class="topbar-actions">
+      <button class="icon-btn" id="btn-domain" type="button" title="Gestione dominio" aria-label="Gestione dominio"><i data-icon="globe"></i></button>
+      <button class="icon-btn" id="btn-theme" type="button" title="Cambia tema" aria-label="Cambia tema"></button>
+      <button class="icon-btn" id="btn-dock" type="button" title="Download" aria-label="Mostra i download" aria-controls="side">
+        <i data-icon="download"></i>
+        <span class="counter" id="dock-counter" hidden>0</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="shell">
+
+    <!-- ───────────── Palcoscenico ───────────── -->
+    <main class="stage">
+
+      <!-- 1. Ricerca -->
+      <section class="view is-active" id="view-search" aria-labelledby="hero-title">
+        <div class="hero">
+          <p class="eyebrow">Il tuo cinema, sul NAS</p>
+          <h1 class="hero-title" id="hero-title">Cerca. Scegli.<br><span class="grad-text">Scarica.</span></h1>
+          <p class="hero-sub">Serie TV, film e anime in un solo posto. I download continuano anche se cambi pagina.</p>
+        </div>
+
+        <form class="searchbar" id="search-form" role="search" autocomplete="off">
+          <i data-icon="search"></i>
+          <input type="text" id="ricerca" placeholder="Cerca un titolo…" aria-label="Titolo da cercare" enterkeyhint="search" spellcheck="false">
+          <button class="icon-btn sm clear" id="btn-clear" type="button" aria-label="Svuota la ricerca"><i data-icon="x"></i></button>
+          <button class="btn btn-primary" id="btn-cerca" type="submit"><span class="btn-label">Cerca</span></button>
+        </form>
+
+        <div class="search-options" id="lang-row">
+          <span class="field-label">Lingua</span>
+          <div class="segmented" id="lang-search" role="group" aria-label="Lingua">
+            <button type="button" data-lang="IT" aria-pressed="true">🇮🇹 Italiano</button>
+            <button type="button" data-lang="EN" aria-pressed="false">🇬🇧 English</button>
+          </div>
+        </div>
+
+        <div class="sources" id="sources" role="group" aria-label="Sorgente">
+          <button type="button" class="source" data-site="streamingcommunity" aria-pressed="true" style="--h:265">
+            <span class="dot">SC</span><span><strong>StreamingCommunity</strong><small>Serie, film · IT / EN</small></span>
+          </button>
+          <button type="button" class="source" data-site="mediasetinfinity" aria-pressed="false" style="--h:195">
+            <span class="dot">MI</span><span><strong>Mediaset Infinity</strong><small>Serie, film · IT</small></span>
+          </button>
+          <button type="button" class="source" data-site="animeunity" aria-pressed="false" style="--h:335">
+            <span class="dot">AU</span><span><strong>AnimeUnity</strong><small>Anime</small></span>
+          </button>
+        </div>
+
+        <div class="recent" id="recent" hidden>
+          <div class="recent-head">
+            <span class="field-label">Ricerche recenti</span>
+            <button type="button" class="link-btn" id="btn-clear-recent"><i data-icon="trash"></i>Cancella</button>
+          </div>
+          <div class="chips" id="recent-chips"></div>
+        </div>
+      </section>
+
+      <!-- 2. Risultati -->
+      <section class="view" id="view-results" aria-labelledby="results-title">
+        <div class="view-head">
+          <button class="icon-btn" type="button" data-nav="search" aria-label="Nuova ricerca"><i data-icon="back"></i></button>
+          <div class="view-head-text">
+            <p class="eyebrow" id="results-eyebrow">Risultati</p>
+            <h2 id="results-title">—</h2>
+          </div>
+        </div>
+
+        <div class="search-options" id="results-toolbar" style="margin-top:0">
+          <div class="segmented" id="type-tabs" role="tablist" aria-label="Tipo di contenuto">
+            <button type="button" role="tab" data-tab="tv" aria-selected="true"><i data-icon="tv"></i>Serie TV <span class="count" id="count-tv">0</span></button>
+            <button type="button" role="tab" data-tab="movie" aria-selected="false"><i data-icon="film"></i>Film <span class="count" id="count-movie">0</span></button>
+          </div>
+          <div class="segmented" id="lang-results" role="group" aria-label="Lingua">
+            <button type="button" data-lang="IT" aria-pressed="true">🇮🇹 Ita</button>
+            <button type="button" data-lang="EN" aria-pressed="false">🇬🇧 Eng</button>
+          </div>
+        </div>
+
+        <div id="results-body"></div>
+      </section>
+
+      <!-- 3. Episodi -->
+      <section class="view" id="view-episodes" aria-labelledby="episodes-title">
+        <div class="view-head">
+          <button class="icon-btn" type="button" data-nav="results" aria-label="Torna ai risultati"><i data-icon="back"></i></button>
+          <div class="view-head-text">
+            <p class="eyebrow">Scegli gli episodi</p>
+            <h2 id="episodes-title">—</h2>
+          </div>
+        </div>
+
+        <div id="episodes-body"></div>
+
+        <div class="action-bar" id="action-bar" hidden>
+          <div class="summary"><strong id="sel-count">Nessun episodio</strong><small id="sel-detail">Seleziona almeno un episodio</small></div>
+          <button class="btn btn-primary" id="btn-start-tv" type="button" disabled><i data-icon="download"></i>Scarica</button>
+        </div>
+      </section>
+
+      <!-- 4. Monitor -->
+      <section class="view" id="view-monitor" aria-labelledby="monitor-title">
+        <div class="view-head">
+          <div class="view-head-text">
+            <p class="eyebrow" id="monitor-eyebrow">Download avviati</p>
+            <h2 id="monitor-title">Download in corso</h2>
+          </div>
+          <button class="btn btn-ghost btn-sm" type="button" data-nav="search"><i data-icon="search"></i>Nuova ricerca</button>
+        </div>
+        <p class="muted" style="margin:-8px 0 22px">I download proseguono anche se torni alla ricerca.</p>
+        <div class="job-list" id="monitor-jobs"></div>
+      </section>
+
+      <!-- 5. Dominio -->
+      <section class="view" id="view-domain" aria-labelledby="domain-title">
+        <div class="view-head">
+          <button class="icon-btn" type="button" id="btn-domain-back" aria-label="Indietro"><i data-icon="back"></i></button>
+          <div class="view-head-text">
+            <p class="eyebrow">Impostazioni</p>
+            <h2 id="domain-title">Gestione dominio</h2>
+          </div>
+        </div>
+
+        <div class="panel" id="domain-panel">
+          <div class="panel-alert" id="domain-alert" hidden><i data-icon="alert"></i><div><div id="domain-alert-text"></div><div id="domain-alert-detail" style="font-weight:400;margin-top:2px"></div></div></div>
+
+          <p class="muted" style="margin-bottom:20px">Cerca in automatico oppure inserisci a mano l'estensione per <b id="domain-site-name" style="color:var(--text)">StreamingCommunity</b>.</p>
+
+          <div class="field">
+            <label class="field-label" for="new-domain-input">Nuova estensione</label>
+            <input class="input" type="text" id="new-domain-input" placeholder="Es. pet, to, network" autocapitalize="off" autocomplete="off" spellcheck="false">
+          </div>
+
+          <div class="btn-row">
+            <button class="btn btn-ghost" type="button" id="btn-auto-update"><i data-icon="wand"></i><span class="btn-label">Cerca in automatico</span></button>
+            <button class="btn btn-primary" type="button" id="btn-save-domain"><i data-icon="check"></i>Salva</button>
+          </div>
+
+          <p class="status-line" id="update-status" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- ───────────── Pannello download (laterale su desktop, bottom sheet su mobile) ───────────── -->
+    <aside class="side" id="side" aria-label="Download">
+      <div class="dock-panel">
+        <div class="dock-head" id="dock-head">
+          <span class="dock-handle" aria-hidden="true"></span>
+          <h3>Download</h3>
+          <span class="dock-summary" id="dock-summary">Nessuno attivo</span>
+        </div>
+        <div class="dock-list" id="dock-list"></div>
+      </div>
+    </aside>
+    <div class="dock-backdrop" id="dock-backdrop"></div>
+
+  </div>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+<div class="tip" id="tip" role="tooltip"></div>
+
+<dialog class="modal" id="confirm">
+  <form method="dialog">
+    <h3 id="confirm-title">Conferma</h3>
+    <p id="confirm-text"></p>
+    <div class="btn-row">
+      <button class="btn btn-ghost btn-sm" value="cancel" id="confirm-no">Indietro</button>
+      <button class="btn btn-danger btn-sm" value="ok" id="confirm-yes">Conferma</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="{{ asset('js/icons.js') }}"></script>
+<script src="{{ asset('js/app.js') }}"></script>
+</body>
+</html>
