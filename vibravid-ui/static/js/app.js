@@ -37,10 +37,17 @@
     return item && item.image ? '/api/cover?u=' + encodeURIComponent(item.image) : '';
   }
   function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+  /* Sessione scaduta (401): si torna al login, poi si rientra qui */
+  function goLogin() { location.href = '/login?next=' + encodeURIComponent(location.pathname); }
+  function authed(res) {
+    if (res.status === 401) { goLogin(); throw new Error('auth'); }
+    return res;
+  }
   function post(url, params, json) {
     return fetch(url, json
       ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params) }
-      : { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(params) });
+      : { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(params) }
+    ).then(authed);
   }
 
   var SITE_NAMES = { streamingcommunity: 'StreamingCommunity', mediasetinfinity: 'Mediaset Infinity', animeunity: 'AnimeUnity' };
@@ -817,6 +824,7 @@
     }).then(function (ok) {
       if (!ok) return;
       fetch('/api/cancel/' + encodeURIComponent(id), { method: 'POST' })
+        .then(authed)
         .then(function (r) { if (!r.ok) throw new Error(); toast('info', 'Download annullato'); })
         .catch(function () { toast('error', 'Annullamento non riuscito', 'Il download potrebbe essere già terminato.'); });
     });
@@ -848,8 +856,13 @@
       try { onJobs(JSON.parse(e.data)); } catch (err) { console.error('SSE:', err); }
     };
     es.onerror = function () {
-      // Se il browser ha rinunciato a riconnettersi lo facciamo noi
-      if (es.readyState === 2) { es.close(); setTimeout(startSSE, 3000); }
+      // Se il browser ha rinunciato a riconnettersi lo facciamo noi (o, se la sessione e' scaduta, si rifa' il login)
+      if (es.readyState === 2) {
+        es.close();
+        fetch('/api/me').then(function (r) {
+          if (r.status === 401) goLogin(); else setTimeout(startSSE, 3000);
+        }).catch(function () { setTimeout(startSSE, 3000); });
+      }
     };
   }
 

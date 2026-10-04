@@ -43,6 +43,9 @@
     <div class="topbar-actions">
       <button class="icon-btn" id="btn-domain" type="button" title="Gestione dominio" aria-label="Gestione dominio"><i data-icon="globe"></i></button>
       <button class="icon-btn" id="btn-theme" type="button" title="Cambia tema" aria-label="Cambia tema"></button>
+      <form method="post" action="{{ url_for('logout') }}" class="logout-form">
+        <button class="icon-btn" type="submit" title="Esci{% if auth_user %} ({{ auth_user }}){% endif %}" aria-label="Esci"><i data-icon="logout"></i></button>
+      </form>
       <button class="icon-btn" id="btn-dock" type="button" title="Download" aria-label="Mostra i download" aria-controls="side">
         <i data-icon="download"></i>
         <span class="counter" id="dock-counter" hidden>0</span>

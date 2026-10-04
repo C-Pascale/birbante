@@ -7,6 +7,14 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__,
             template_folder=os.path.join(BASE_DIR, 'templates'),
             static_folder=os.path.join(BASE_DIR, 'static'))
+
+# Login: tutta la logica e' in auth.py. Da qui in poi ogni route richiede la sessione
+# (tranne /login, il suo stile e /healthz).
+import sys
+if BASE_DIR not in sys.path:      # auth.py sta accanto ad app.py anche se l'app e' avviata da un'altra cartella
+    sys.path.insert(0, BASE_DIR)
+from auth import init_auth
+init_auth(app)
 DOMAINS_FILE = "/app/Conf/domains.json"
 STATUS_DIR = "/tmp/vibravid_status"
 os.makedirs(STATUS_DIR, exist_ok=True)

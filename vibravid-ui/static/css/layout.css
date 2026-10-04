@@ -51,6 +51,7 @@
 
 .topbar-spacer { flex: 1; }
 .topbar-actions { display: flex; align-items: center; gap: 10px; }
+.logout-form { display: contents; margin: 0; }
 
 /* ── Shell a due colonne ─────────────────────────────────────────────── */
 .shell {

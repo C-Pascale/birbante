@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="it" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#07080f">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Accedi · VibraVid</title>
+  <link rel="icon" type="image/svg+xml" href="{{ asset('img/favicon.svg') }}">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Sora:wght@600;700;800&display=swap">
+
+  <link rel="stylesheet" href="{{ asset('css/tokens.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/base.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/animations.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/components.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/auth.css') }}">
+  <script src="{{ asset('js/theme.js') }}"></script>
+</head>
+<body>
+<div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+
+<main class="auth-shell">
+  <form class="auth-card panel{% if error %} is-error{% endif %}" method="post" action="{{ url_for('login_submit') }}" id="login-form">
+    <div class="auth-brand">
+      <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+        <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b5cf6"/><stop offset=".5" stop-color="#6366f1"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs>
+        <rect width="64" height="64" rx="18" fill="url(#lg)"/>
+        <path d="M20 22l12 22 12-22" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>VibraVid</span>
+    </div>
+
+    <h1 class="auth-title">Accedi</h1>
+    <p class="muted auth-sub">Area privata. Inserisci le tue credenziali per continuare.</p>
+
+    {% if not configured %}
+    <div class="panel-alert" role="alert">
+      <i data-icon="alert"></i>
+      <div>
+        Login non ancora configurato.
+        <div class="auth-hint">Imposta la password dal server:</div>
+        <code class="auth-code">python3 /config/auth.py set-password</code>
+      </div>
+    </div>
+    {% elif error %}
+    <div class="panel-alert" role="alert"><i data-icon="alert"></i><div>{{ error }}</div></div>
+    {% endif %}
+
+    <input type="hidden" name="next" value="{{ next }}">
+
+    <div class="field">
+      <label class="field-label" for="username">Utente</label>
+      <input class="input" id="username" name="username" type="text" value="{{ username }}"
+             autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false"
+             required {% if not username %}autofocus{% endif %} {% if not configured %}disabled{% endif %}>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="password">Password</label>
+      <div class="pw-wrap">
+        <input class="input" id="password" name="password" type="password"
+               autocomplete="current-password" required {% if username %}autofocus{% endif %}
+               {% if not configured %}disabled{% endif %}>
+        <button class="icon-btn sm pw-toggle" type="button" id="pw-toggle" aria-label="Mostra la password" aria-pressed="false"><i data-icon="eye"></i></button>
+      </div>
+    </div>
+
+    <label class="check">
+      <input type="checkbox" name="remember" value="1" checked {% if not configured %}disabled{% endif %}>
+      <span>Resta connesso su questo dispositivo <small>(30 giorni)</small></span>
+    </label>
+
+    <button class="btn btn-primary auth-submit" type="submit" {% if not configured %}disabled{% endif %}>
+      <i data-icon="lock"></i>Entra
+    </button>
+  </form>
+</main>
+
+<script src="{{ asset('js/icons.js') }}"></script>
+<script src="{{ asset('js/login.js') }}"></script>
+</body>
+</html>

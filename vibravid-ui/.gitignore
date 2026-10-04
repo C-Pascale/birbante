@@ -1,2 +1,7 @@
 __pycache__/
 *.py[cod]
+
+# credenziali del login: mai nella repo
+auth.json
+auth.json.tmp
+.secret_key
