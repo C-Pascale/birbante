@@ -1,19 +1,26 @@
 # Login di VibraVid UI
 
-Un solo utente, password salvata solo come hash. Tutte le pagine e le API richiedono il login
-(escluse `/login`, il suo stile e `/healthz`). Codice: `auth.py`; in `app.py` c'e' solo `init_auth(app)`.
+Piu' utenti, ognuno con la sua password (salvata solo come hash). Tutte le pagine e le API richiedono il
+login (escluse `/login`, il suo stile e `/healthz`). Codice: `auth.py`; in `app.py` c'e' solo `init_auth(app)`.
+I download sono condivisi: ogni utente vede e puo' annullare quelli di tutti.
 
-## Prima configurazione / cambio password
+## Gestione utenti
 
-Finche' non imposti una password nessuno puo' entrare (e la pagina di login lo dice).
+Finche' non c'e' almeno un utente nessuno puo' entrare (e la pagina di login lo dice).
 Dal server, dentro il container (o dalla console di Portainer):
 
-    docker exec -it <nome-container> python3 /config/auth.py set-password
-    docker exec -it <nome-container> python3 /config/auth.py set-password --user altronome
+    docker exec -it <nome-container> python3 /config/auth.py set-password --user carmine   # primo utente
+    docker exec -it <nome-container> python3 /config/auth.py add-user maria                 # aggiunge un utente
+    docker exec -it <nome-container> python3 /config/auth.py set-password maria             # cambia la sua password
+    docker exec -it <nome-container> python3 /config/auth.py remove-user maria              # lo elimina
+    docker exec -it <nome-container> python3 /config/auth.py list-users
 
-- Minimo 10 caratteri. Il file `auth.json` (hash, permessi 600) e `.secret_key` stanno accanto ad `app.py`
-  e sono ignorati da git.
-- Cambiare la password chiude subito tutte le sessioni aperte, senza riavviare.
+- Nomi utente: 2-32 caratteri tra lettere, numeri, `.` `_` `-`. Maiuscole e minuscole sono equivalenti.
+- Password: minimo 10 caratteri. Con un solo utente `set-password` non ha bisogno del nome.
+- Non si puo' eliminare l'ultimo utente.
+- Cambiare la password o rimuovere un utente chiude subito le sue sessioni (quelle degli altri restano),
+  senza riavviare. Il vecchio `auth.json` a utente singolo viene letto e convertito alla prima modifica.
+- `auth.json` (hash, permessi 600) e `.secret_key` stanno accanto ad `app.py` e sono ignorati da git.
 - "Resta connesso" = 30 giorni che scorrono a ogni visita (tetto assoluto 90). Senza spunta: 12 ore di inattivita'.
 - 5 password sbagliate da uno stesso IP = blocco di 15 minuti.
 
@@ -32,7 +39,7 @@ essere raggiungibile se non da nginx: niente `ports:` sul container, solo la ret
 
 | Variabile | Significato |
 |---|---|
-| `VV_USER`, `VV_PASSWORD_HASH` | credenziali da compose al posto di `auth.json` (nel compose i `$` vanno raddoppiati: `$$`) |
+| `VV_USER`, `VV_PASSWORD_HASH` | un solo utente da compose al posto di `auth.json` (i `$` vanno raddoppiati: `$$`); in questo caso i comandi sopra non si usano |
 | `VV_SECRET_KEY` | chiave dei cookie (default: `.secret_key` generata da sola) |
 | `VV_DATA_DIR` | dove tenere `auth.json` e `.secret_key` |
 | `VV_PROXY_HOPS` | proxy fidati davanti all'app (default 1; `0` se non c'e' nessun proxy) |

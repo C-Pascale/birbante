@@ -1,20 +1,23 @@
 """
 Autenticazione di VibraVid UI.
 
-Un solo utente. Password salvata solo come hash (mai in chiaro) in auth.json oppure nelle
-variabili d'ambiente. Sessione = cookie firmato, HttpOnly + SameSite=Lax (+ Secure quando la
-connessione e' HTTPS). Tutte le route sono protette di default: serve il login per qualsiasi
-pagina, /api/*, il flusso /api/events e le copertine. Restano pubblici solo la pagina di login,
-il suo stile e /healthz.
+Piu' utenti, ognuno con la sua password (salvata solo come hash in auth.json oppure nelle variabili
+d'ambiente). Sessione = cookie firmato, HttpOnly + SameSite=Lax (+ Secure quando la connessione e'
+HTTPS). Tutte le route sono protette di default: serve il login per qualsiasi pagina, /api/*, il
+flusso /api/events e le copertine. Restano pubblici solo la pagina di login, il suo stile e /healthz.
+I download sono condivisi: ogni utente vede e puo' annullare quelli di tutti.
 
 Agganciato ad app.py con una riga:   init_auth(app)
 
-Impostare / cambiare la password (dentro il container):
-    python3 /config/auth.py set-password            # chiede la password due volte
-    python3 /config/auth.py set-password --user nome
+Gestione utenti (dentro il container):
+    python3 /config/auth.py set-password [--user nome]   primo utente, oppure cambia la password
+    python3 /config/auth.py add-user nome                aggiunge un utente
+    python3 /config/auth.py remove-user nome             elimina un utente (mai l'ultimo)
+    python3 /config/auth.py list-users                   elenca gli utenti
+    (aggiungi --password-stdin per leggere la password dallo standard input)
 
 Variabili d'ambiente opzionali:
-    VV_USER, VV_PASSWORD_HASH   credenziali da compose invece di auth.json (attenzione ai $ -> $$)
+    VV_USER, VV_PASSWORD_HASH   un solo utente da compose, al posto di auth.json (attenzione ai $ -> $$)
     VV_SECRET_KEY               chiave di firma dei cookie (default: .secret_key generata da sola)
     VV_DATA_DIR                 dove tenere auth.json e .secret_key (default: cartella di app.py)
     VV_PROXY_HOPS               quanti proxy fidati davanti all'app (default 1 = nginx; 0 = nessuno)
@@ -27,6 +30,7 @@ import hmac
 import json
 import os
 import posixpath
+import re
 import secrets
 import sys
 import threading
@@ -52,6 +56,7 @@ FAIL_WINDOW = 15 * 60       # ... entro questa finestra ...
 LOCK_SECONDS = 15 * 60      # ... poi quell'IP e' bloccato per tanto
 GLOBAL_FAIL_LIMIT = 30      # troppi errori da IP diversi: ogni tentativo viene rallentato
 MIN_PASSWORD_LEN = 10
+USERNAME_RE = re.compile(r'^[a-z0-9._-]{2,32}$')
 
 # Pubblico senza login. Il resto, compresi /api/* e /static/js/app.js, richiede la sessione.
 PUBLIC_ENDPOINTS = {'login_page', 'login_submit', 'healthz'}
@@ -59,28 +64,39 @@ PUBLIC_STATIC = ('css/', 'img/', 'js/theme.js', 'js/icons.js', 'js/login.js')
 
 _lock = threading.Lock()
 _fails = {}                 # ip -> [istanti dei tentativi sbagliati]
-_creds_cache = {'mtime': None, 'value': None}
+_users_cache = {'mtime': None, 'value': {}}
+# Hash finto: se l'utente non esiste si controlla comunque una password, cosi' i tempi non lo rivelano
+_DUMMY_HASH = generate_password_hash('utente-inesistente')
 
 
-# ───────────────────────────── credenziali ─────────────────────────────
-def _creds():
-    """(utente, hash) oppure None se il login non e' ancora configurato."""
+# ───────────────────────────── utenti ─────────────────────────────
+def _norm(name):
+    """Nomi utente senza distinzione tra maiuscole e minuscole (la tastiera del telefono aiuta poco)."""
+    return str(name or '').strip().lower()
+
+
+def _users():
+    """{nome: hash}. Vuoto se il login non e' ancora configurato."""
     env_hash = os.environ.get('VV_PASSWORD_HASH')
     if env_hash:
-        return (os.environ.get('VV_USER') or 'admin', env_hash)
+        return {_norm(os.environ.get('VV_USER') or 'admin'): env_hash}
     try:
         mtime = os.path.getmtime(AUTH_FILE)
     except OSError:
-        return None
-    if _creds_cache['mtime'] != mtime:           # riletto solo se il file cambia
+        return {}
+    if _users_cache['mtime'] != mtime:           # riletto solo se il file cambia
+        value = {}
         try:
             with open(AUTH_FILE, 'r', encoding='utf-8') as f:
                 d = json.load(f)
-            value = (str(d.get('user') or 'admin'), str(d['password_hash']))
-        except (OSError, ValueError, KeyError):
-            value = None
-        _creds_cache.update(mtime=mtime, value=value)
-    return _creds_cache['value']
+            if isinstance(d.get('users'), dict):
+                value = {_norm(k): str(v) for k, v in d['users'].items() if v}
+            elif d.get('password_hash'):          # vecchio formato a utente singolo
+                value = {_norm(d.get('user') or 'admin'): str(d['password_hash'])}
+        except (OSError, ValueError, AttributeError):
+            value = {}
+        _users_cache.update(mtime=mtime, value=value)
+    return dict(_users_cache['value'])
 
 
 def _fingerprint(user, pw_hash):
@@ -147,8 +163,9 @@ def _global_fail_count():
 # ───────────────────────────── sessione ─────────────────────────────
 def _session_user():
     """Nome utente se la sessione e' valida, altrimenti None."""
-    creds = _creds()
-    if not creds or session.get('fp') != _fingerprint(*creds):
+    name = session.get('u')
+    pw_hash = _users().get(name) if name else None
+    if not pw_hash or session.get('fp') != _fingerprint(name, pw_hash):
         return None
     now = time.time()
     iat = session.get('iat', 0)
@@ -159,7 +176,7 @@ def _session_user():
         return None
     if now - seen > 300:                          # non riscrive il cookie a ogni richiesta
         session['seen'] = now
-    return creds[0]
+    return name
 
 
 def _safe_next(target):
@@ -193,7 +210,7 @@ def _render_login(status=200, error='', info=''):
         'login.html',
         error=error,
         info=info,
-        configured=_creds() is not None,
+        configured=bool(_users()),
         next=_safe_next(request.values.get('next', '/')),
         username=request.form.get('username', ''),
     ), status=status)
@@ -208,8 +225,8 @@ def login_page():
 
 
 def login_submit():
-    creds = _creds()
-    if not creds:
+    users = _users()
+    if not users:
         return _render_login(503)
     ip = _client_ip()
     wait = _locked_for(ip)
@@ -221,15 +238,16 @@ def login_submit():
     if _global_fail_count() > GLOBAL_FAIL_LIMIT:
         time.sleep(2)
 
-    user = request.form.get('username', '')
+    name = _norm(request.form.get('username', ''))
     password = request.form.get('password', '')
-    # Entrambi i controlli girano sempre: i tempi non rivelano se e' sbagliato l'utente o la password
-    user_ok = hmac.compare_digest(user.encode('utf-8'), creds[0].encode('utf-8'))
+    stored = users.get(name)
+    # La password viene verificata sempre (con un hash finto se l'utente non esiste):
+    # i tempi non rivelano se e' sbagliato l'utente o la password
     try:
-        pw_ok = check_password_hash(creds[1], password)
+        pw_ok = check_password_hash(stored or _DUMMY_HASH, password)
     except Exception:
         pw_ok = False
-    if not (user_ok and pw_ok):
+    if not (stored and pw_ok):
         _register_fail(ip)
         return _render_login(401, error='Credenziali non valide.')
 
@@ -238,7 +256,7 @@ def login_submit():
     remember = request.form.get('remember') == '1'
     now = time.time()
     session.clear()
-    session.update(fp=_fingerprint(*creds), iat=now, seen=now, remember=remember)
+    session.update(u=name, fp=_fingerprint(name, stored), iat=now, seen=now, remember=remember)
     session.permanent = remember                  # True: cookie con scadenza (30 giorni, a scorrimento)
     return redirect(_safe_next(request.form.get('next', '/')))
 
@@ -327,42 +345,110 @@ def init_auth(app):
     app.add_url_rule('/healthz', 'healthz', healthz, methods=['GET'])
     app.context_processor(lambda: {'auth_user': g.get('auth_user', '')})
 
-    if _creds() is None:
+    if not _users():
         print('[auth] Login NON configurato: nessuno puo\' entrare finche\' non imposti la password:\n'
               '       python3 %s set-password' % os.path.abspath(__file__), file=sys.stderr)
 
 
 # ───────────────────────────── riga di comando ─────────────────────────────
-def _write_auth_file(user, pw_hash):
+def _save_users(users):
     tmp = AUTH_FILE + '.tmp'
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        json.dump({'user': user, 'password_hash': pw_hash}, f)
+        json.dump({'users': users}, f, indent=2)
     os.replace(tmp, AUTH_FILE)
+    _users_cache['mtime'] = None
 
 
-def _cli(argv):
-    if not argv or argv[0] != 'set-password':
-        print(__doc__)
-        return 1
-    current = _creds()
-    user = argv[argv.index('--user') + 1] if '--user' in argv and argv.index('--user') + 1 < len(argv) \
-        else (current[0] if current else 'admin')
+def _option(argv, flag):
+    return argv[argv.index(flag) + 1] if flag in argv and argv.index(flag) + 1 < len(argv) else None
+
+
+def _ask_password(argv, name):
     if '--password-stdin' in argv:                # per script / docker exec senza terminale
         pw = sys.stdin.readline().rstrip('\r\n')
         pw2 = pw
     else:
-        pw = getpass.getpass('Nuova password per "%s": ' % user)
+        pw = getpass.getpass('Password per "%s": ' % name)
         pw2 = getpass.getpass('Ripeti la password: ')
     if pw != pw2:
         print('Le due password non coincidono.', file=sys.stderr)
-        return 1
+        return None
     if len(pw) < MIN_PASSWORD_LEN:
         print('Password troppo corta: almeno %d caratteri.' % MIN_PASSWORD_LEN, file=sys.stderr)
-        return 1
-    _write_auth_file(user, generate_password_hash(pw))
-    print('Fatto. Utente "%s" salvato in %s. Le sessioni gia\' aperte sono state chiuse.' % (user, AUTH_FILE))
-    return 0
+        return None
+    return pw
+
+
+def _fail(msg):
+    print(msg, file=sys.stderr)
+    return 1
+
+
+def _cli(argv):
+    if os.environ.get('VV_PASSWORD_HASH'):
+        return _fail('Le credenziali arrivano da VV_PASSWORD_HASH (variabili d\'ambiente): '
+                     'cambiale nel compose, qui auth.json non viene usato.')
+    cmd = argv[0] if argv else ''
+    users = _users()
+    # Argomento positivo = nome utente (il primo che non e' un'opzione)
+    positional = [a for a in argv[1:] if not a.startswith('--') and a != _option(argv, '--user')]
+    name = _norm(_option(argv, '--user') or (positional[0] if positional else ''))
+
+    if cmd == 'list-users':
+        if not users:
+            print('Nessun utente: usa set-password per crearne uno.')
+        for u in sorted(users):
+            print(u)
+        return 0
+
+    if cmd == 'set-password':
+        if not name:
+            if len(users) == 1:
+                name = next(iter(users))
+            elif not users:
+                name = 'admin'
+            else:
+                return _fail('Piu\' utenti presenti (%s): indica quale, es. set-password nome.' % ', '.join(sorted(users)))
+        if users and name not in users:
+            return _fail('L\'utente "%s" non esiste. Per crearlo: add-user %s' % (name, name))
+        if not USERNAME_RE.match(name):
+            return _fail('Nome utente non valido: 2-32 caratteri tra lettere minuscole, numeri, . _ -')
+        pw = _ask_password(argv, name)
+        if pw is None:
+            return 1
+        users[name] = generate_password_hash(pw)
+        _save_users(users)
+        print('Fatto. Password di "%s" salvata. Le sue sessioni gia\' aperte sono state chiuse.' % name)
+        return 0
+
+    if cmd == 'add-user':
+        if not name:
+            return _fail('Uso: add-user nome')
+        if not USERNAME_RE.match(name):
+            return _fail('Nome utente non valido: 2-32 caratteri tra lettere minuscole, numeri, . _ -')
+        if name in users:
+            return _fail('L\'utente "%s" esiste gia\': per cambiargli la password usa set-password %s' % (name, name))
+        pw = _ask_password(argv, name)
+        if pw is None:
+            return 1
+        users[name] = generate_password_hash(pw)
+        _save_users(users)
+        print('Fatto. Utente "%s" aggiunto. Utenti: %s' % (name, ', '.join(sorted(users))))
+        return 0
+
+    if cmd == 'remove-user':
+        if not name or name not in users:
+            return _fail('Uso: remove-user nome  (utenti: %s)' % (', '.join(sorted(users)) or 'nessuno'))
+        if len(users) == 1:
+            return _fail('Non puoi eliminare l\'ultimo utente: nessuno potrebbe piu\' entrare.')
+        del users[name]
+        _save_users(users)
+        print('Fatto. Utente "%s" eliminato e sessioni chiuse. Rimasti: %s' % (name, ', '.join(sorted(users))))
+        return 0
+
+    print(__doc__)
+    return 1
 
 
 if __name__ == '__main__':
