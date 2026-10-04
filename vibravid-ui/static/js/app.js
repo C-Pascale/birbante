@@ -32,6 +32,10 @@
     // Solo toni dal blu al rosa: niente gialli/verdi, restano nel tema cinematico
     return (215 + (h % 170)) % 360;
   }
+  /* Copertina: l'immagine passa dal proxy del server (cache + niente problemi di CDN/referer) */
+  function coverURL(item) {
+    return item && item.image ? '/api/cover?u=' + encodeURIComponent(item.image) : '';
+  }
   function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
   function post(url, params, json) {
     return fetch(url, json
@@ -357,21 +361,30 @@
         if ((item.title || '').indexOf('[IT]') !== -1) tags.push('IT');
         if ((item.title || '').indexOf('[EN]') !== -1) tags.push('EN');
       }
+      var cover = coverURL(item);
       var meta = [];
-      if (item.year) meta.push(esc(item.year));
+      if (item.year && item.year !== '-') meta.push(esc(item.year));
       if (item.episodes_count) meta.push(esc(item.episodes_count) + ' ep');
 
       var card = make(
         '<button type="button" class="title-card" style="--h:' + hue(disp) + ';--i:' + idx + '" aria-label="' + esc(disp) + '">' +
           '<span class="poster"></span>' +
           '<span class="initial">' + esc((disp.trim().charAt(0) || '?').toUpperCase()) + '</span>' +
+          (cover ? '<img class="cover" src="' + esc(cover) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">' : '') +
           '<span class="tags">' + tags.map(function (t) { return '<span class="tag">' + esc(t) + '</span>'; }).join('') + '</span>' +
           '<span class="scrim"><span class="name">' + esc(disp) + '</span>' +
             (meta.length ? '<span class="meta">' + meta.join('<span>·</span>') + '</span>' : '') + '</span>' +
           '<span class="go">' + icon('arrow') + '</span>' +
         '</button>');
+      var img = $('.cover', card);
+      if (img) {
+        // Con la copertina caricata sfuma sopra il gradiente; se manca resta la locandina colorata
+        img.addEventListener('load', function () { card.classList.add('has-cover'); });
+        img.addEventListener('error', function () { img.remove(); });
+        if (img.complete && img.naturalWidth) card.classList.add('has-cover');
+      }
       card.addEventListener('click', function () {
-        handleSelection(disp, disp, item.type, item.url, item.episodes_count);
+        handleSelection(disp, disp, item.type, item.url, item.episodes_count, cover);
       });
       grid.appendChild(card);
     });
@@ -382,6 +395,14 @@
   /* ───────────────────────── Selezione titolo ───────────────────────── */
   function openEpisodes(disp) {
     $('#episodes-title').textContent = disp;
+    var head = $('#episodes-cover');
+    head.hidden = true;
+    if (S.title.cover) {
+      head.onload = function () { head.hidden = false; };
+      head.onerror = function () { head.hidden = true; };
+      head.src = S.title.cover;
+      if (head.complete && head.naturalWidth) head.hidden = false;
+    }
     $('#action-bar').hidden = true;
     $('#episodes-body').innerHTML =
       '<div class="skeleton season-sk"></div><div class="skeleton season-sk"></div><div class="skeleton season-sk"></div>';
@@ -400,8 +421,8 @@
       .catch(function () { episodesError('Errore di comunicazione col server.'); });
   }
 
-  function handleSelection(rawT, dispT, type, url, epCount) {
-    S.title = { raw: rawT, disp: dispT };
+  function handleSelection(rawT, dispT, type, url, epCount, cover) {
+    S.title = { raw: rawT, disp: dispT, cover: cover || '' };
     var isTv = type === 'tv' || type === 'show';
 
     if (S.site === 'animeunity') {

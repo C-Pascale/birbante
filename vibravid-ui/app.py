@@ -1,6 +1,7 @@
 from flask import Flask, render_template, request, jsonify, Response, url_for
 import subprocess, os, json, requests, re, threading, time, uuid
-from urllib.parse import urlparse, urlunparse
+import hashlib, ipaddress, socket
+from urllib.parse import urlparse, urlunparse, urljoin
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__,
@@ -273,6 +274,132 @@ def cleanup_jobs():
 def index():
     return render_template('index.html')
 
+# -------------------------------------------------------
+# Copertine
+# search_json.py restituisce per ogni titolo il campo "image" (URL sul CDN del sito).
+# Il browser non lo scarica direttamente (domini che ruotano, hotlink/referer, DNS
+# bloccati): passa da /api/cover, che scarica l'immagine lato server una volta sola
+# e la tiene in cache su disco.
+# -------------------------------------------------------
+COVER_DIR = "/tmp/vibravid_covers"
+COVER_MAX_BYTES = 5 * 1024 * 1024
+COVER_MAX_FILES = 600
+COVER_HOSTS = set()      # host visti nei risultati di ricerca: sono gli unici scaricabili
+_cover_failed = {}       # chiave cache -> istante fino a cui non ritentare
+os.makedirs(COVER_DIR, exist_ok=True)
+
+def _remember_cover_hosts(results):
+    """Registra gli host delle copertine appena ricevute da search_json.py."""
+    if not isinstance(results, list):
+        return
+    for item in results:
+        if isinstance(item, dict) and item.get('image'):
+            host = urlparse(str(item['image'])).hostname
+            if host:
+                COVER_HOSTS.add(host.lower())
+
+def _is_public_host(host):
+    """False se l'host risolve verso la rete locale (protezione SSRF)."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0].split('%')[0])
+            if (ip.is_private or ip.is_loopback or ip.is_link_local or
+                    ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+                return False
+        return bool(infos)
+    except (OSError, ValueError):
+        return False
+
+def _fetch_cover(url):
+    """Scarica l'immagine. Ritorna (bytes, content_type) oppure (None, None)."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+    }
+    for _ in range(5):   # redirect e un eventuale secondo tentativo col Referer
+        p = urlparse(url)
+        if p.scheme not in ('http', 'https') or not p.hostname or not _is_public_host(p.hostname):
+            return None, None
+        r = requests.get(url, headers=headers, timeout=10, stream=True, allow_redirects=False)
+        try:
+            if r.status_code in (301, 302, 303, 307, 308) and r.headers.get('Location'):
+                url = urljoin(url, r.headers['Location'])
+                continue
+            if r.status_code == 403 and 'Referer' not in headers:
+                bare_host = re.sub(r'^cdn\.', '', p.hostname)
+                headers['Referer'] = p.scheme + '://' + bare_host + '/'
+                continue
+            if r.status_code != 200:
+                return None, None
+            ctype = r.headers.get('Content-Type', '').split(';')[0].strip().lower()
+            # Solo immagini raster: un SVG servito dal nostro dominio potrebbe contenere script
+            if not ctype.startswith('image/') or 'svg' in ctype:
+                return None, None
+            data = b''
+            for chunk in r.iter_content(65536):
+                data += chunk
+                if len(data) > COVER_MAX_BYTES:
+                    return None, None
+            return (data, ctype) if data else (None, None)
+        finally:
+            r.close()
+    return None, None
+
+def _prune_covers():
+    """Tiene la cache sotto COVER_MAX_FILES eliminando i file piu' vecchi."""
+    try:
+        files = sorted((os.path.join(COVER_DIR, f) for f in os.listdir(COVER_DIR)), key=os.path.getmtime)
+        for path in files[:max(0, len(files) - COVER_MAX_FILES)]:
+            os.remove(path)
+    except OSError:
+        pass
+
+@app.route('/api/cover')
+def cover_api():
+    url = request.args.get('u', '')
+    host = (urlparse(url).hostname or '').lower()
+    if host not in COVER_HOSTS:
+        return ('', 404)
+
+    key = hashlib.sha1(url.encode('utf-8')).hexdigest()
+    img_path = os.path.join(COVER_DIR, key + '.img')
+    type_path = os.path.join(COVER_DIR, key + '.type')
+    data = ctype = None
+    try:
+        with open(img_path, 'rb') as f:
+            data = f.read()
+        with open(type_path, 'r') as f:
+            ctype = f.read().strip()
+    except OSError:
+        data = ctype = None
+
+    if data is None:
+        if _cover_failed.get(key, 0) > time.time():
+            return ('', 404)
+        try:
+            data, ctype = _fetch_cover(url)
+        except Exception:
+            data = ctype = None
+        if data is None:
+            _cover_failed[key] = time.time() + 600   # niente martellamento per 10 minuti
+            return ('', 404)
+        try:
+            for path, content, mode in ((img_path, data, 'wb'), (type_path, ctype, 'w')):
+                with open(path + '.tmp', mode) as f:
+                    f.write(content)
+                os.replace(path + '.tmp', path)
+            _prune_covers()
+        except OSError:
+            pass
+
+    resp = Response(data, mimetype=ctype)
+    resp.headers['Cache-Control'] = 'public, max-age=604800, immutable'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Content-Security-Policy'] = "default-src 'none'; sandbox"
+    return resp
+
 @app.route('/api/search', methods=['POST'])
 def search_api():
     try:
@@ -286,7 +413,9 @@ def search_api():
         # Any earlier stray lines (import-time warnings, fallback logs, etc.) are
         # ignored instead of breaking json.loads() on the whole stdout.
         lines = [l for l in result.stdout.strip().splitlines() if l.strip()]
-        return jsonify(json.loads(lines[-1]) if lines else [{"error": "Nessun output dallo script"}])
+        data = json.loads(lines[-1]) if lines else [{"error": "Nessun output dallo script"}]
+        _remember_cover_hosts(data)
+        return jsonify(data)
     except Exception as e:
         return jsonify([{"error": str(e)}])
 

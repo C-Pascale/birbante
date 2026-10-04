@@ -1,5 +1,23 @@
 import sys, json, os, contextlib, importlib
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
+def _cover(item):
+    """URL della copertina del titolo, '' se il sito non ne fornisce una.
+    Gli Entries di VibraVid hanno gia' il campo `image` (streamingcommunity, animeunity,
+    mediasetinfinity lo valorizzano) e la property `poster`: qui lo leggiamo soltanto,
+    cosi' il codice in VibraVid/ resta quello originale."""
+    try:
+        if isinstance(item, dict):
+            url = item.get('image') or item.get('poster_url')
+        else:
+            url = getattr(item, 'poster', None) or getattr(item, 'image', None)
+        url = str(url or '').strip()
+    except Exception:
+        return ''
+    if url.startswith('//'):
+        url = 'https:' + url
+    return url if url.startswith(('http://', 'https://')) else ''
+
 def search_and_return_json(query, site="streamingcommunity"):
     results_list = []
     try:
@@ -62,7 +80,7 @@ def search_and_return_json(query, site="streamingcommunity"):
                 item_type = "tv"
             else:
                 direct_url = f"{base_url}/titles/{item_id}-{slug}"
-            results_list.append({"title": f"{name} [{lang}]", "year": year, "type": item_type, "url": direct_url, "episodes_count": ep_count})
+            results_list.append({"title": f"{name} [{lang}]", "year": year, "type": item_type, "url": direct_url, "episodes_count": ep_count, "image": _cover(item)})
         print(json.dumps(results_list))
     except Exception as e:
         print(json.dumps([{"error": f"Errore interno: {str(e)}"}]))

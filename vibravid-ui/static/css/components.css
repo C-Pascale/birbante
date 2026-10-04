@@ -318,9 +318,31 @@
   font-size: clamp(6.5rem, 14vw, 9.5rem);
   line-height: 1;
   color: rgb(255 255 255 / 0.15);
-  transition: transform var(--t-slow) var(--ease);
+  transition: transform var(--t-slow) var(--ease), opacity var(--t);
   user-select: none;
 }
+/* Copertina vera: sfuma sopra la locandina a gradiente (che resta come ripiego) */
+.title-card .cover {
+  position: absolute; inset: 0; z-index: -1;
+  width: 100%; height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity var(--t-slow) var(--ease), transform var(--t-slow) var(--ease);
+}
+.title-card.has-cover .cover { opacity: 1; }
+.title-card.has-cover .initial { opacity: 0; }
+.title-card.has-cover:hover .cover { transform: scale(1.06); }
+
+.head-cover {
+  width: 56px; height: 84px; flex: none;
+  object-fit: cover;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-md);
+  animation: pop 0.45s var(--ease);
+}
+@media (min-width: 600px) { .head-cover { width: 72px; height: 108px; border-radius: var(--r-md); } }
+
 .title-card .tags { position: absolute; top: 12px; left: 12px; right: 12px; display: flex; gap: 6px; flex-wrap: wrap; }
 .tag {
   padding: 3px 9px;
