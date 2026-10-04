@@ -16,7 +16,7 @@ Dal server, dentro il container (o dalla console di Portainer):
     docker exec -it <nome-container> python3 /config/auth.py list-users
 
 - Nomi utente: 2-32 caratteri tra lettere, numeri, `.` `_` `-`. Maiuscole e minuscole sono equivalenti.
-- Password: minimo 10 caratteri. Con un solo utente `set-password` non ha bisogno del nome.
+- Password: minimo 8 caratteri. Con un solo utente `set-password` non ha bisogno del nome.
 - Non si puo' eliminare l'ultimo utente.
 - Cambiare la password o rimuovere un utente chiude subito le sue sessioni (quelle degli altri restano),
   senza riavviare. Il vecchio `auth.json` a utente singolo viene letto e convertito alla prima modifica.

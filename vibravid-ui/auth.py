@@ -55,7 +55,7 @@ MAX_FAILS = 5               # tentativi sbagliati per IP ...
 FAIL_WINDOW = 15 * 60       # ... entro questa finestra ...
 LOCK_SECONDS = 15 * 60      # ... poi quell'IP e' bloccato per tanto
 GLOBAL_FAIL_LIMIT = 30      # troppi errori da IP diversi: ogni tentativo viene rallentato
-MIN_PASSWORD_LEN = 10
+MIN_PASSWORD_LEN = 8
 USERNAME_RE = re.compile(r'^[a-z0-9._-]{2,32}$')
 
 # Pubblico senza login. Il resto, compresi /api/* e /static/js/app.js, richiede la sessione.
