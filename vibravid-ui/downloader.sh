@@ -23,7 +23,9 @@ TMP_ROOT="$TMP_BASE/temp_work_$$"
 # Usa il file di stato passato da app.py (uno per job); se assente, fallback al default
 STATUS_FILE="${STATUS_FILE:-/app/status.txt}"
 LOG_FILE="${LOG_FILE:-/app/debug.log}"
-DEST_SERIE="${DEST_SERIE:-/mnt/SerieTv/StreamingCommunity}"
+# TEMPORANEO: disco SerieTv guasto -> uso la cartella Tampone sulla share Film.
+# Per tornare alla normalita ripristinare: /mnt/SerieTv/StreamingCommunity
+DEST_SERIE="${DEST_SERIE:-/mnt/Film/Tampone}"
 DEST_FILM="${DEST_FILM:-/mnt/Film/Carmine}"
 MAX_TENTATIVI="${MAX_TENTATIVI:-3}"
 
