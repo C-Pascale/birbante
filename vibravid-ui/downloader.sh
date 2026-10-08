@@ -23,9 +23,12 @@ TMP_ROOT="$TMP_BASE/temp_work_$$"
 # Usa il file di stato passato da app.py (uno per job); se assente, fallback al default
 STATUS_FILE="${STATUS_FILE:-/app/status.txt}"
 LOG_FILE="${LOG_FILE:-/app/debug.log}"
-# TEMPORANEO: disco SerieTv guasto -> uso la cartella Tampone sulla share Film.
-# Per tornare alla normalita ripristinare: /mnt/SerieTv/StreamingCommunity
-DEST_SERIE="${DEST_SERIE:-/mnt/Film/Tampone}"
+# Destinazioni sul NAS (sovrascrivibili con variabili d'ambiente):
+#   serie TV (StreamingCommunity, Mediaset Infinity e futuri) -> share SerieTv / "Serie Tv"
+#   anime (AnimeUnity)                                        -> share SerieTv / "Anime"
+#   film                                                      -> share Film / "Carmine"
+DEST_SERIE="${DEST_SERIE:-/mnt/SerieTv/Serie Tv}"
+DEST_ANIME="${DEST_ANIME:-/mnt/SerieTv/Anime}"
 DEST_FILM="${DEST_FILM:-/mnt/Film/Carmine}"
 MAX_TENTATIVI="${MAX_TENTATIVI:-3}"
 
@@ -73,8 +76,10 @@ lancia_download() {
 # ---------------------------------------------------------------- 1. cartelle NAS
 echo "RICERCA|Controllo archivio NAS per \"$RICERCA\"..." > "$STATUS_FILE"
 
-# Se c'è una stagione è una Serie/Anime, altrimenti Film
-if [ "$STAGIONE" != "*" ]; then
+# Anime -> cartella Anime; altre sorgenti con una stagione -> Serie TV; senza stagione -> Film
+if [ "$SITE" = "animeunity" ]; then
+    BASE_DEST="$DEST_ANIME"
+elif [ "$STAGIONE" != "*" ]; then
     BASE_DEST="$DEST_SERIE"
 else
     BASE_DEST="$DEST_FILM"
