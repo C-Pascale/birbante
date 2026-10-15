@@ -5,6 +5,7 @@
 # = manual.py upstream 1.4.5 + le due patch di progresso della 1.3.1.
 # Le patch scrivono "pct|speed|size|segments|episodio" in STATUS_FILE + ".pct",
 # che app.py legge per la barra di avanzamento.
+# In piu': patch lazy per la lista episodi di AnimeUnity (vedi vv_patches.py).
 
 import os
 import sys
@@ -75,8 +76,23 @@ def _patch_media_downloader():
         print("[manual.py] ATTENZIONE: patch nome episodio non applicata", file=sys.stderr)
 
 
+def _patch_animeunity_episodes():
+    """
+    AnimeUnity con numerazione assoluta (es. episodi 25-26): upstream chiede gli episodi
+    con un intervallo troppo corto, riceve una lista vuota e termina senza scaricare.
+    La correzione sta in vv_patches.py e viene applicata al momento dell'import.
+    """
+    try:
+        from vv_patches import install_animeunity_episodes_patch
+
+        install_animeunity_episodes_patch()
+    except Exception:
+        print("[manual.py] ATTENZIONE: patch episodi AnimeUnity non applicata", file=sys.stderr)
+
+
 _patch_bar_manager()
 _patch_media_downloader()
+_patch_animeunity_episodes()
 
 from VibraVid.cli.run import main
 from VibraVid.utils.exit_pause import pause_if_needed
