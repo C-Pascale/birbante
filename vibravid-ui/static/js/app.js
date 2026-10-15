@@ -428,13 +428,37 @@
       .catch(function () { episodesError('Errore di comunicazione col server.'); });
   }
 
+  /* AnimeUnity: elenco reale degli episodi (le stagioni con numerazione assoluta partono da
+     25, 37...). Se il sito non risponde si ricade sulla griglia 1..N dal conteggio della ricerca. */
+  function loadAnimeEpisodes(url, epCount) {
+    var fallback = function () {
+      generateGrid([{ season: 1, episodes_count: parseInt(epCount, 10) || 12 }]);
+    };
+    var m = String(url || '').match(/\/anime\/(\d+)-([^/?#]+)/);
+    if (!m) { fallback(); return; }
+
+    post('/api/tv_info', { media_id: m[1], slug: m[2], site: S.site })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var ok = Array.isArray(d) && d[0] && !d[0].error;
+        if (ok && parseInt(d[0].episodes_count, 10) === 0) {
+          episodesError('AnimeUnity non ha ancora episodi per questo titolo.');
+        } else if (ok) {
+          generateGrid(d);
+        } else {
+          fallback();
+        }
+      })
+      .catch(fallback);
+  }
+
   function handleSelection(rawT, dispT, type, url, epCount, cover) {
     S.title = { raw: rawT, disp: dispT, cover: cover || '' };
     var isTv = type === 'tv' || type === 'show';
 
     if (S.site === 'animeunity') {
       openEpisodes(dispT);
-      generateGrid([{ season: 1, episodes_count: parseInt(epCount, 10) || 12 }]);
+      loadAnimeEpisodes(url, epCount);
 
     } else if (S.site === 'mediasetinfinity') {
       if (isTv) {
@@ -474,12 +498,15 @@
       var s = sd.season;
       var count = parseInt(sd.episodes_count, 10) || 0;
       var names = Array.isArray(sd.episodes) ? sd.episodes : [];
+      // "numbers": numeri reali degli episodi (es. [25, 26]); assente = 1..count
+      var numbers = Array.isArray(sd.numbers) && sd.numbers.length === count ? sd.numbers : null;
       S.seasons[s] = count;
       S.sel[s] = new Set();
 
       var eps = '';
-      for (var e = 1; e <= count; e++) {
-        var t = names[e - 1] || '';
+      for (var i = 0; i < count; i++) {
+        var e = numbers ? numbers[i] : i + 1;
+        var t = names[i] || '';
         eps += '<button type="button" class="ep" aria-pressed="false" data-e="' + e + '"' +
                (t ? ' data-title="' + esc(t) + '" aria-label="Episodio ' + e + ': ' + esc(t) + '"' : ' aria-label="Episodio ' + e + '"') +
                '>' + e + '</button>';

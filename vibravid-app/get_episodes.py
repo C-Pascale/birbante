@@ -18,6 +18,21 @@ def _episode_names(episodes):
         names.append(str(name) if name else "")
     return names
 
+def _anime_payload(episodes):
+    """Payload per la UI da una lista episodi AnimeUnity.
+    Se TUTTI i numeri sono interi restituisce anche "numbers" (es. [25, 26]): la UI li mostra
+    cosi' come sono e li manda a VibraVid, che li abbina al numero reale dell'episodio
+    (le stagioni con numerazione assoluta non partono da 1). Con numeri non interi
+    (6.5, 12-13...) niente "numbers": la UI ricade sulla numerazione 1..N per posizione."""
+    numbers = []
+    for ep in episodes or []:
+        raw = str(ep.get('number', '')).strip() if isinstance(ep, dict) else ''
+        if not raw.isdigit():
+            return {"season": 1, "episodes_count": len(episodes or []), "episodes": []}
+        numbers.append(int(raw))
+    numbers = sorted(set(numbers))
+    return {"season": 1, "episodes_count": len(numbers), "numbers": numbers, "episodes": []}
+
 def fetch_tv_info(media_id, slug, site="streamingcommunity"):
     try:
         # Everything that can print to stdout — including module imports, which can
@@ -30,6 +45,21 @@ def fetch_tv_info(media_id, slug, site="streamingcommunity"):
                 from VibraVid.services._base import site_constants
                 SiteConstantClass = type(site_constants)
                 SiteConstantClass.SITE_NAME = property(lambda self: site)
+
+        if site == "animeunity":
+            # Niente ricerca: basta l'id. Usiamo la lista episodi corretta di vv_patches
+            # (upstream, con numerazione assoluta, restituisce una lista vuota).
+            with open(os.devnull, 'w') as devnull:
+                with contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
+                    from VibraVid.services.animeunity.scrapper import ScrapeSerieAnime
+                    import vv_patches
+                    scraper = ScrapeSerieAnime(str(site_constants.FULL_URL).rstrip('/'))
+                    scraper.setup(None, int(media_id), slug)
+                    vv_patches.fetch_all_episodes(scraper)
+            if scraper.episodes_cache is None:
+                raise Exception("Elenco episodi AnimeUnity non disponibile")
+            print(json.dumps([_anime_payload(scraper.episodes_cache)]))
+            return
 
         if site == "mediasetinfinity":
             show_url = str(media_id)
