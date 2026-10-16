@@ -42,6 +42,8 @@
     </div>
     {% elif error %}
     <div class="panel-alert" role="alert"><i data-icon="alert"></i><div>{{ error }}</div></div>
+    {% elif info %}
+    <div class="panel-alert" role="status"><i data-icon="info"></i><div>{{ info }}</div></div>
     {% endif %}
 
     <input type="hidden" name="next" value="{{ next }}">

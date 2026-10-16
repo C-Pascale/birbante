@@ -23,6 +23,10 @@ Variabili d'ambiente opzionali:
     VV_PROXY_HOPS               quanti proxy fidati davanti all'app (default 1 = nginx; 0 = nessuno)
     VV_ALLOWED_HOSTS            host extra accettati nell'header Origin, separati da virgola
     VV_COOKIE_SECURE            "0" per non marcare Secure il cookie (default: Secure se HTTPS)
+    VV_PORTAL_URL               indirizzo del portale Casa (es. https://mimolab.duckdns.org)
+    VV_CASA_VERIFY_URL          login unico con Casa: indirizzo interno con cui chiedere a Casa chi sei,
+                                es. http://192.168.1.34:8100/auth/verify?service=vibravid
+    VV_CASA_COOKIE              nome del cookie di Casa (default: casa_session)
 """
 import getpass
 import hashlib
@@ -36,7 +40,9 @@ import sys
 import threading
 import time
 from datetime import timedelta
-from urllib.parse import urlparse
+import urllib.error
+import urllib.request
+from urllib.parse import quote, urlparse
 
 from flask import (Response, g, jsonify, redirect, render_template, request,
                    session, url_for)
@@ -124,6 +130,94 @@ def _secret_key():
         print('[auth] ATTENZIONE: non riesco a salvare .secret_key, '
               'dopo ogni riavvio bisognera\' rifare il login.', file=sys.stderr)
     return key
+
+
+# ───────────────────────────── login unico con Casa ─────────────────────────────
+# Casa mette il suo cookie su tutto il dominio (es. mimolab.duckdns.org), quindi il browser lo manda
+# anche qui. VibraVid non lo interpreta: lo gira a Casa (rete interna) e Casa risponde chi e' e se
+# ha il permesso. Se Casa non risponde o il cookie manca, resta il login normale di VibraVid.
+CASA_VERIFY_URL = os.environ.get('VV_CASA_VERIFY_URL', '').strip()
+CASA_COOKIE = os.environ.get('VV_CASA_COOKIE', 'casa_session').strip() or 'casa_session'
+CASA_CACHE_OK = 20          # secondi: quanto ci si fida di una risposta positiva (il logout da Casa vale entro questo tempo)
+CASA_CACHE_NO = 5
+CASA_USER_RE = re.compile(r'^[A-Za-z0-9._-]{2,32}$')
+CASA_TRY_COOKIE = 'vv_casa_try'
+_casa_cache = {}
+_casa_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _portal_url():
+    u = (os.environ.get('VV_PORTAL_URL') or '').strip().rstrip('/')
+    return u if u.startswith(('http://', 'https://')) else ''
+
+
+def _casa_enabled():
+    return bool(CASA_VERIFY_URL and _portal_url())
+
+
+def _on_portal_domain():
+    """True se questa richiesta arriva da un indirizzo sotto il dominio di Casa (dove il cookie condiviso esiste).
+    Dall'IP della rete locale (192.168.x.x:1337) no: li' vale solo il login di VibraVid."""
+    base = urlparse(_portal_url()).hostname
+    mine = urlparse('//' + request.host).hostname
+    return bool(base and mine) and (mine == base or mine.endswith('.' + base))
+
+
+def _casa_check():
+    """('ok', nome) | ('deny', None) | ('none', None) | ('error', None)"""
+    if not _casa_enabled():
+        return ('none', None)
+    token = request.cookies.get(CASA_COOKIE, '')
+    if not token or len(token) > 4096:
+        return ('none', None)
+    key = hashlib.sha256(token.encode()).hexdigest()
+    now = time.time()
+    with _lock:
+        hit = _casa_cache.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    try:
+        req = urllib.request.Request(CASA_VERIFY_URL, headers={'Cookie': '%s=%s' % (CASA_COOKIE, token)})
+        with _casa_opener.open(req, timeout=2) as r:
+            who = (r.headers.get('X-Auth-User') or '').strip()
+            result = ('ok', who) if r.status == 204 and CASA_USER_RE.match(who) else ('none', None)
+    except urllib.error.HTTPError as e:
+        result = ('deny', None) if e.code == 403 else ('none', None)
+    except Exception:
+        result = ('error', None)
+    ttl = CASA_CACHE_OK if result[0] == 'ok' else CASA_CACHE_NO
+    with _lock:
+        if len(_casa_cache) > 500:
+            for k in [k for k, v in _casa_cache.items() if v[0] < now]:
+                _casa_cache.pop(k, None)
+        _casa_cache[key] = (now + ttl, result)
+    return result
+
+
+def _casa_login_redirect():
+    """Redirect verso il login di Casa (che poi rimanda qui), oppure None se non e' il caso:
+    non sul dominio di Casa, Casa non risponde, o il giro e' gia' stato fatto (niente cicli)."""
+    if not _casa_enabled() or not _on_portal_domain():
+        return None
+    if request.cookies.get(CASA_TRY_COOKIE) or request.args.get('local') == '1':
+        return None
+    if _casa_check()[0] == 'error':
+        return None
+    nxt = _safe_next(request.args.get('next', '/')) if request.endpoint == 'login_page' else _safe_next(request.full_path.rstrip('?') if request.method == 'GET' else '/')
+    back = request.host_url.rstrip('/') + nxt
+    resp = redirect(_portal_url() + '/?next=' + quote(back, safe=''))
+    resp.set_cookie(CASA_TRY_COOKIE, '1', max_age=15, httponly=True, samesite='Lax',
+                    secure=request.is_secure)
+    return resp
+
+
+def _casa_denied_page():
+    html = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>VibraVid</title><body style="font-family:system-ui;max-width:30rem;margin:18vh auto;padding:0 1.2rem;'
+            'background:#1d1916;color:#efe5d8"><h1 style="font-family:Georgia,serif">Accesso non consentito</h1>'
+            '<p>Il tuo account di Casa non ha accesso a VibraVid. Chiedi all\'amministratore di assegnartelo.</p>'
+            '<p><a style="color:#de9a6b" href="%s">Torna a Casa</a></p></body>' % (_portal_url() or '/'))
+    return Response(html, status=403, mimetype='text/html')
 
 
 # ───────────────────────────── anti brute-force ─────────────────────────────
@@ -219,9 +313,18 @@ def _render_login(status=200, error='', info=''):
 
 
 def login_page():
-    if _session_user():
+    who = _casa_check()[0]
+    if who == 'ok' or _session_user():
         return redirect(_safe_next(request.args.get('next', '/')))
-    return _render_login()
+    if who == 'deny':
+        return _casa_denied_page()
+    to_casa = _casa_login_redirect()
+    if to_casa:
+        return to_casa
+    info = ''
+    if request.cookies.get(CASA_TRY_COOKIE) and _casa_enabled() and _on_portal_domain():
+        info = 'Il login di Casa non e\' arrivato fin qui: accedi con le credenziali di VibraVid.'
+    return _render_login(info=info)
 
 
 def login_submit():
@@ -263,6 +366,10 @@ def login_submit():
 
 def logout():
     session.clear()
+    if g.get('auth_via') == 'casa' and _portal_url():
+        return redirect(_portal_url())             # il logout vero si fa su Casa
+    if _casa_enabled() and _on_portal_domain():
+        return redirect(url_for('login_page', local='1'))   # senza questo il login di Casa ti riporterebbe subito dentro
     return redirect(url_for('login_page'))
 
 
@@ -291,11 +398,22 @@ def _guard():
     if request.endpoint in PUBLIC_ENDPOINTS or _is_public_static():
         return None
 
+    kind, casa_user = _casa_check()
+    if kind == 'ok':
+        g.auth_user, g.auth_via = casa_user, 'casa'
+        if request.cookies.get(CASA_TRY_COOKIE):
+            g.clear_try = True                     # il giro con Casa e' riuscito
+        return None
+
     user = _session_user()
     if user:
         g.auth_user = user
         return None
 
+    if kind == 'deny':
+        if request.path.startswith('/api/'):
+            return jsonify({'error': 'denied', 'message': 'Il tuo account non ha accesso a VibraVid.'}), 403
+        return _casa_denied_page()
     if request.path.startswith('/api/'):
         return jsonify({'error': 'auth', 'message': 'Sessione scaduta: rifai il login.'}), 401
     target = request.full_path.rstrip('?') if request.method == 'GET' else '/'
@@ -303,6 +421,8 @@ def _guard():
 
 
 def _security_headers(resp):
+    if g.get('clear_try'):
+        resp.delete_cookie(CASA_TRY_COOKIE)
     resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
     resp.headers.setdefault('X-Frame-Options', 'DENY')
     resp.headers.setdefault('Referrer-Policy', 'same-origin')
