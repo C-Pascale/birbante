@@ -42,6 +42,7 @@ essere raggiungibile se non da nginx: niente `ports:` sul container, solo la ret
 | `VV_USER`, `VV_PASSWORD_HASH` | un solo utente da compose al posto di `auth.json` (i `$` vanno raddoppiati: `$$`); in questo caso i comandi sopra non si usano |
 | `VV_SECRET_KEY` | chiave dei cookie (default: `.secret_key` generata da sola) |
 | `VV_DATA_DIR` | dove tenere `auth.json` e `.secret_key` |
+| `VV_PORTAL_URL` | indirizzo del portale "Casa" (es. `https://casa.tuodominio.it`): se impostato, in alto compare il tasto casetta per tornarci |
 | `VV_PROXY_HOPS` | proxy fidati davanti all'app (default 1; `0` se non c'e' nessun proxy) |
 | `VV_ALLOWED_HOSTS` | host extra accettati nell'header Origin, separati da virgola |
 | `VV_COOKIE_SECURE` | `0` per non marcare Secure il cookie (default: Secure solo su HTTPS) |

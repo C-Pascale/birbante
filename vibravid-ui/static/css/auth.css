@@ -22,11 +22,11 @@
   font-family: var(--font-display);
   font-weight: 700;
   font-size: 1.2rem;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.01em;
 }
-.auth-brand .brand-mark { width: 40px; height: 40px; filter: drop-shadow(0 6px 14px rgb(var(--accent-rgb) / 0.55)); }
+.auth-brand .brand-mark { width: 40px; height: 40px; filter: none; }
 
-.auth-title { font-size: clamp(1.8rem, 6vw, 2.3rem); letter-spacing: -0.04em; }
+.auth-title { font-size: clamp(1.8rem, 6vw, 2.3rem); letter-spacing: -0.015em; }
 .auth-sub { margin: 8px 0 24px; font-size: 0.95rem; }
 
 .auth-hint { margin: 6px 0 8px; font-weight: 400; color: var(--text-2); }

@@ -29,6 +29,12 @@ jobs_lock = threading.Lock()
 # -------------------------------------------------------
 # Interfaccia: HTML in templates/, stile in static/css/, logica in static/js/
 # -------------------------------------------------------
+def _portal_url():
+    """Indirizzo del portale "Casa" (variabile VV_PORTAL_URL): se c'è, in alto compare il tasto per tornarci."""
+    u = (os.environ.get('VV_PORTAL_URL') or '').strip()
+    return u if u.startswith(('http://', 'https://')) else ''
+
+
 @app.context_processor
 def inject_asset():
     """asset('css/base.css') -> /static/css/base.css?v=<data modifica>: il browser
@@ -39,7 +45,7 @@ def inject_asset():
         except OSError:
             v = 0
         return url_for('static', filename=path) + '?v=' + str(v)
-    return dict(asset=asset)
+    return dict(asset=asset, portal_url=_portal_url())
 
 
 # -------------------------------------------------------

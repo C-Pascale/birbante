@@ -28,24 +28,24 @@ h1, h2, h3, h4, h5, p, figure { margin: 0; }
 
 h1, h2, h3, h4 {
   font-family: var(--font-display);
-  letter-spacing: -0.02em;
+  letter-spacing: -0.01em;
   line-height: 1.15;
 }
 
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; border: 0; background: none; padding: 0; -webkit-tap-highlight-color: transparent; }
 input { outline: 0; }
-a { color: var(--accent-2); }
+a { color: var(--accent); }
 
 [hidden] { display: none !important; }
 
 :focus-visible {
-  outline: 2px solid var(--accent-2);
+  outline: 2px solid var(--accent);
   outline-offset: 3px;
   border-radius: 8px;
 }
 
-::selection { background: rgb(var(--accent-rgb) / 0.4); }
+::selection { background: rgb(var(--accent-rgb) / 0.32); }
 
 /* Scrollbar discreta */
 * { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
@@ -58,7 +58,7 @@ a { color: var(--accent-2); }
   overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
 }
 
-/* ── Sfondo aurora ───────────────────────────────────────────────────── */
+/* ── Sfondo: luce calda, come nel portale "Casa" ─────────────────────── */
 .aurora {
   position: fixed;
   inset: 0;
@@ -66,40 +66,14 @@ a { color: var(--accent-2); }
   overflow: hidden;
   pointer-events: none;
   background:
-    radial-gradient(1100px 700px at 85% -10%, rgb(var(--accent-rgb) / 0.12), transparent 60%),
+    radial-gradient(1100px 520px at 12% -10%, rgb(var(--accent-rgb) / 0.11), transparent 70%),
+    radial-gradient(900px 480px at 100% 0%, rgb(var(--success-rgb) / 0.09), transparent 70%),
     var(--bg);
 }
+.aurora i { display: none; }
 
-.aurora i {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(90px);
-  will-change: transform;
-}
-.aurora i:nth-child(1) { width: 58vmax; height: 58vmax; left: -18vmax; top: -24vmax; background: var(--aurora-1); animation: drift-a 30s ease-in-out infinite alternate; }
-.aurora i:nth-child(2) { width: 46vmax; height: 46vmax; right: -14vmax; top: 8vmax; background: var(--aurora-2); animation: drift-b 36s ease-in-out infinite alternate; }
-.aurora i:nth-child(3) { width: 40vmax; height: 40vmax; left: 22vmax; bottom: -26vmax; background: var(--aurora-3); animation: drift-c 42s ease-in-out infinite alternate; }
-
-.aurora::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background-image:
-    linear-gradient(var(--grid) 1px, transparent 1px),
-    linear-gradient(90deg, var(--grid) 1px, transparent 1px);
-  background-size: 56px 56px;
-  -webkit-mask-image: radial-gradient(ellipse 70% 55% at 50% 0%, #000 0%, transparent 75%);
-          mask-image: radial-gradient(ellipse 70% 55% at 50% 0%, #000 0%, transparent 75%);
-}
-
-/* ── Testo con gradiente ─────────────────────────────────────────────── */
-.grad-text {
-  background: var(--grad);
-  -webkit-background-clip: text;
-          background-clip: text;
-  -webkit-text-fill-color: transparent;
-  color: transparent;
-}
+/* ── Parola in evidenza (era un gradiente) ───────────────────────────── */
+.grad-text { color: var(--accent); }
 
 .eyebrow {
   font-size: 0.72rem;

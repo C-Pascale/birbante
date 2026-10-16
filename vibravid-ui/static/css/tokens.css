@@ -1,5 +1,5 @@
 /* ==========================================================================
-   VibraVid UI — design tokens
+   VibraVid UI — design tokens (stessa palette calda del portale "Casa")
    Tutti i colori, i raggi, le ombre e i tempi vivono qui.
    Il tema scuro è il default; quello chiaro si attiva con <html data-theme="light">
    (lo imposta static/js/theme.js: segue il sistema oppure la scelta manuale).
@@ -9,62 +9,62 @@
   color-scheme: dark;
 
   /* ── Tipografia ───────────────────────────────────────────────────── */
-  --font-ui: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
-  --font-display: "Sora", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
   --font-mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
   /* ── Superfici ────────────────────────────────────────────────────── */
-  --bg: #07080f;
-  --surface: rgba(255, 255, 255, 0.05);
-  --surface-2: rgba(255, 255, 255, 0.08);
-  --surface-solid: #12152b;
-  --topbar-bg: rgba(7, 8, 15, 0.72);
-  --border: rgba(255, 255, 255, 0.09);
-  --border-strong: rgba(255, 255, 255, 0.2);
-  --grid: rgba(255, 255, 255, 0.035);
-  --sheen: rgba(255, 255, 255, 0.09);
+  --bg: #1d1916;
+  --surface: #28221e;
+  --surface-2: #302923;
+  --surface-solid: #28221e;
+  --topbar-bg: rgba(29, 25, 22, 0.86);
+  --border: #3b332c;
+  --border-strong: #54493f;
+  --grid: transparent;
+  --sheen: rgba(255, 240, 225, 0.08);
 
   /* ── Testo ────────────────────────────────────────────────────────── */
-  --text: #eef0ff;
-  --text-2: #a7acce;
-  --text-3: #6f759a;
-  --on-accent: #ffffff;
+  --text: #efe5d8;
+  --text-2: #b9aa99;
+  --text-3: #8d7f70;
+  --on-accent: #2a1c12;
 
   /* ── Accenti ──────────────────────────────────────────────────────── */
-  --accent: #8b5cf6;
-  --accent-rgb: 139 92 246;
-  --accent-2: #22d3ee;
-  --accent-2-rgb: 34 211 238;
-  --grad: linear-gradient(120deg, #8b5cf6 0%, #6366f1 48%, #22d3ee 100%);
-  --grad-soft: linear-gradient(120deg, rgb(139 92 246 / 0.22), rgb(34 211 238 / 0.16));
+  --accent: #de9a6b;
+  --accent-rgb: 222 154 107;
+  --accent-2: #e0b058;
+  --accent-2-rgb: 224 176 88;
+  --grad: linear-gradient(var(--accent), var(--accent));
+  --grad-soft: linear-gradient(rgb(var(--accent-rgb) / 0.16), rgb(var(--accent-rgb) / 0.16));
 
   /* ── Stati ────────────────────────────────────────────────────────── */
-  --success: #34d399;
-  --success-rgb: 52 211 153;
-  --warn: #fbbf24;
-  --warn-rgb: 251 191 36;
-  --danger: #fb7185;
-  --danger-rgb: 251 113 133;
-  --info: #60a5fa;
-  --info-rgb: 96 165 250;
+  --success: #8ab583;
+  --success-rgb: 138 181 131;
+  --warn: #dcae4f;
+  --warn-rgb: 220 174 79;
+  --danger: #de7a68;
+  --danger-rgb: 222 122 104;
+  --info: #8fb0c4;
+  --info-rgb: 143 176 196;
 
   /* ── Aurora (sfondo animato) ──────────────────────────────────────── */
-  --aurora-1: rgba(139, 92, 246, 0.34);
-  --aurora-2: rgba(34, 211, 238, 0.2);
-  --aurora-3: rgba(244, 114, 182, 0.16);
+  --aurora-1: transparent;
+  --aurora-2: transparent;
+  --aurora-3: transparent;
 
   /* ── Forme ────────────────────────────────────────────────────────── */
   --r-xs: 8px;
   --r-sm: 12px;
   --r-md: 16px;
-  --r-lg: 22px;
-  --r-xl: 28px;
+  --r-lg: 18px;
+  --r-xl: 22px;
   --r-pill: 999px;
 
   /* ── Ombre ────────────────────────────────────────────────────────── */
-  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.25);
-  --shadow-md: 0 10px 30px -10px rgba(0, 0, 0, 0.55);
-  --shadow-lg: 0 24px 60px -20px rgba(0, 0, 0, 0.65);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 10px rgba(0, 0, 0, 0.18);
+  --shadow-md: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 22px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 2px 4px rgba(0, 0, 0, 0.35), 0 18px 44px rgba(0, 0, 0, 0.45);
 
   /* ── Movimento ────────────────────────────────────────────────────── */
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -81,46 +81,48 @@
 }
 
 /* ── Tema chiaro ─────────────────────────────────────────────────────── */
+/* (chiaro: crema e terracotta) */
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --bg: #f3f1fb;
-  --surface: rgba(255, 255, 255, 0.7);
-  --surface-2: rgba(255, 255, 255, 0.95);
-  --surface-solid: #ffffff;
-  --topbar-bg: rgba(243, 241, 251, 0.78);
-  --border: rgba(30, 27, 75, 0.1);
-  --border-strong: rgba(30, 27, 75, 0.22);
-  --grid: rgba(30, 27, 75, 0.05);
+  --bg: #f6efe6;
+  --surface: #fffaf3;
+  --surface-2: #f8f0e4;
+  --surface-solid: #fffaf3;
+  --topbar-bg: rgba(246, 239, 230, 0.86);
+  --border: #e4d6c4;
+  --border-strong: #cdb99f;
+  --grid: transparent;
   --sheen: rgba(255, 255, 255, 0.7);
 
-  --text: #17143a;
-  --text-2: #55527a;
-  --text-3: #8b88ad;
+  --text: #3a2f27;
+  --text-2: #6b5b4d;
+  --text-3: #8f7e6e;
+  --on-accent: #fffaf3;
 
-  --accent: #7c3aed;
-  --accent-rgb: 124 58 237;
-  --accent-2: #0891b2;
-  --accent-2-rgb: 8 145 178;
-  --grad: linear-gradient(120deg, #7c3aed 0%, #6366f1 48%, #06b6d4 100%);
-  --grad-soft: linear-gradient(120deg, rgb(124 58 237 / 0.12), rgb(6 182 212 / 0.1));
+  --accent: #c2693d;
+  --accent-rgb: 194 105 61;
+  --accent-2: #a9761b;
+  --accent-2-rgb: 169 118 27;
+  --grad: linear-gradient(var(--accent), var(--accent));
+  --grad-soft: linear-gradient(rgb(var(--accent-rgb) / 0.11), rgb(var(--accent-rgb) / 0.11));
 
-  --success: #059669;
-  --success-rgb: 5 150 105;
-  --warn: #d97706;
-  --warn-rgb: 217 119 6;
-  --danger: #e11d48;
-  --danger-rgb: 225 29 72;
-  --info: #2563eb;
-  --info-rgb: 37 99 235;
+  --success: #5f8a5a;
+  --success-rgb: 95 138 90;
+  --warn: #b27a1a;
+  --warn-rgb: 178 122 26;
+  --danger: #b84f3e;
+  --danger-rgb: 184 79 62;
+  --info: #4f7a92;
+  --info-rgb: 79 122 146;
 
-  --aurora-1: rgba(139, 92, 246, 0.26);
-  --aurora-2: rgba(34, 211, 238, 0.22);
-  --aurora-3: rgba(244, 114, 182, 0.2);
+  --aurora-1: transparent;
+  --aurora-2: transparent;
+  --aurora-3: transparent;
 
-  --shadow-sm: 0 2px 8px rgba(30, 27, 75, 0.08);
-  --shadow-md: 0 12px 32px -12px rgba(30, 27, 75, 0.25);
-  --shadow-lg: 0 28px 60px -24px rgba(30, 27, 75, 0.35);
+  --shadow-sm: 0 1px 2px rgba(80, 52, 30, 0.06), 0 3px 10px rgba(80, 52, 30, 0.06);
+  --shadow-md: 0 1px 2px rgba(80, 52, 30, 0.06), 0 6px 18px rgba(80, 52, 30, 0.08);
+  --shadow-lg: 0 2px 4px rgba(80, 52, 30, 0.08), 0 16px 40px rgba(80, 52, 30, 0.16);
 }
 
 /* ── Su mobile compare la "dock" dei download in basso ───────────────── */

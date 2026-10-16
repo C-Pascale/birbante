@@ -19,7 +19,7 @@
     var t = resolve();
     root.setAttribute('data-theme', t);
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', t === 'light' ? '#f3f1fb' : '#07080f');
+    if (meta) meta.setAttribute('content', t === 'light' ? '#f6efe6' : '#1d1916');
     document.dispatchEvent(new CustomEvent('themechange', { detail: t }));
   }
 
