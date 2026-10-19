@@ -935,6 +935,8 @@
           setStatus('ok', data.message + ' La pagina si ricaricherà…');
           toast('success', 'Dominio aggiornato', data.message);
           setTimeout(function () { location.reload(); }, 2000);
+        } else if (data.skipped) {
+          setStatus('', data.message);   // non e' un errore: cambio a mano recente
         } else {
           setStatus('err', 'Errore: ' + data.message);
         }
@@ -949,7 +951,7 @@
   $('#btn-save-domain').addEventListener('click', function () {
     var field = $('#new-domain-input');
     var value = field.value.trim();
-    if (!value) { setStatus('err', "Inserisci un'estensione valida (es. pet)!"); field.focus(); return; }
+    if (!value) { setStatus('err', "Inserisci un'estensione (es. pet) o il dominio completo (es. streamingcommunityz.build)."); field.focus(); return; }
     setStatus('', 'Aggiornamento in corso…');
     post('/api/update_domain', { site: S.site, new_domain: value }, true)
       .then(function (r) { return r.json(); })

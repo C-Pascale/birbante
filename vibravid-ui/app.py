@@ -49,48 +49,202 @@ def inject_asset():
 
 
 # -------------------------------------------------------
-# Funzione di aggiornamento dominio (invariata)
+# Dominio dei siti (domains.json)
+#  - la ricerca automatica parte solo quando si preme "Cerca in automatico" (niente controlli periodici)
+#  - se il dominio e' stato cambiato a mano da meno di 10 minuti, la ricerca non parte
 # -------------------------------------------------------
-def perform_auto_update(site_key):
-    if site_key.lower() != "streamingcommunity":
-        return False, f"Ricerca automatica non supportata per {site_key}."
-    try:
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        response = requests.get("https://www.streaming-community.school", headers=headers, timeout=15)
-        if response.status_code == 200:
-            match = re.search(r'href=["\'](https?://(?:www\.)?streamingcommunity[^"\'/]+)/?["\']', response.text)
-            if match:
-                new_full_url = match.group(1)
-                new_tld = new_full_url.split('.')[-1]
-                if os.path.exists(DOMAINS_FILE):
-                    with open(DOMAINS_FILE, 'r') as f:
-                        domains = json.load(f)
-                else:
-                    domains = {}
-                key = "streamingcommunity"
-                if key not in domains or not isinstance(domains[key], dict):
-                    domains[key] = {}
-                current_tld = domains[key].get("domain", "")
-                if current_tld != new_tld:
-                    domains[key]["domain"] = new_tld
-                    domains[key]["full_url"] = new_full_url + "/"
-                    with open(DOMAINS_FILE, 'w') as f:
-                        json.dump(domains, f, indent=4)
-                    return True, f"Trovato e aggiornato al dominio: .{new_tld}"
-                else:
-                    return True, f"Il dominio in uso (.{current_tld}) è già l'ultimo disponibile!"
-            return False, "Nessun link funzionante trovato nella pagina di backup."
-        else:
-            return False, f"Il sito di backup ha risposto con errore {response.status_code}."
-    except Exception as e:
-        return False, f"Errore di rete durante lo scraping: {str(e)}"
+CONF_DIR = os.path.dirname(DOMAINS_FILE)
+CONFIG_FILE = os.path.join(CONF_DIR, "config.json")                              # config di VibraVid
+DOMAIN_STATE_FILE = os.environ.get("VV_DOMAIN_STATE") or os.path.join(CONF_DIR, "ui_domain_state.json")
+MANUAL_COOLDOWN = 10 * 60                                                        # secondi
 
-def domain_updater_job():
-    while True:
-        success, msg = perform_auto_update("streamingcommunity")
-        if success and "aggiornato al dominio" in msg:
-            print(f"[AUTO-UPDATE] {msg}")
-        time.sleep(900)
+# Pagina con i link ufficiali. Piu' indirizzi separati da virgola in VV_SC_LINK_PAGES: si prova nell'ordine.
+LINK_PAGES = [u.strip() for u in (os.environ.get("VV_SC_LINK_PAGES") or "https://www.streaming-community.day").split(",")
+              if u.strip().startswith(("http://", "https://"))]
+# sito della UI -> parola che deve comparire nel nome del dominio cercato nella pagina
+AUTO_SITES = {"streamingcommunity": "streamingcommunity"}
+
+domain_lock = threading.Lock()
+_LABEL_RE = re.compile(r'^[a-z0-9]{2,24}$')                      # solo l'estensione: pet, to, build
+_HOST_RE = re.compile(r'^(?:[a-z0-9-]+\.)+[a-z0-9-]{2,}$')       # dominio completo: streamingcommunityz.build
+
+
+def _read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path, data):
+    """Scrittura atomica (file temporaneo + rinomina), cosi' un lettore non trova mai un file a meta'."""
+    tmp = f"{path}.tmp{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        with open(path, "w", encoding="utf-8") as f:       # es. file montato da solo: non si puo' sostituire
+            json.dump(data, f, indent=4, ensure_ascii=False)
+
+
+def _pin_domains():
+    """VibraVid, a ogni avvio e poi ogni 30 minuti, riscarica domains.json dal suo tracker online e
+    cancella le modifiche fatte qui. Con DEFAULT.fetch_domain_online = false usa invece il file locale."""
+    cfg = _read_json(CONFIG_FILE, None)
+    if not isinstance(cfg, dict):
+        return False
+    section = cfg.get("DEFAULT")
+    if not isinstance(section, dict):
+        section = cfg["DEFAULT"] = {}
+    if section.get("fetch_domain_online") is False:
+        return True
+    section["fetch_domain_online"] = False
+    try:
+        _write_json(CONFIG_FILE, cfg)
+        return True
+    except OSError as e:
+        print(f"[DOMINIO] impossibile disattivare l'aggiornamento online: {e}")
+        return False
+
+
+def _manual_cooldown_left(key):
+    """Secondi che mancano alla fine dei 10 minuti dall'ultimo cambio a mano (0 = si puo' cercare)."""
+    state = _read_json(DOMAIN_STATE_FILE, {})
+    at = (state.get(key) or {}).get("manual_at") if isinstance(state, dict) else None
+    if not isinstance(at, (int, float)):
+        return 0
+    left = MANUAL_COOLDOWN - (time.time() - at)
+    return left if 0 < left <= MANUAL_COOLDOWN else 0
+
+
+def _mark_manual(key):
+    state = _read_json(DOMAIN_STATE_FILE, {})
+    if not isinstance(state, dict):
+        state = {}
+    state[key] = {"manual_at": time.time()}
+    try:
+        _write_json(DOMAIN_STATE_FILE, state)
+    except OSError as e:
+        print(f"[DOMINIO] impossibile salvare l'ora del cambio manuale: {e}")
+
+
+def _find_site_link(html, word):
+    """Primo indirizzo nella pagina il cui dominio contiene `word` (es. streamingcommunityz.build)."""
+    host_re = re.compile(r'^(?:[a-z0-9-]+\.)*[a-z0-9-]*' + re.escape(word) + r'[a-z0-9-]*\.[a-z0-9-]{2,}$')
+    candidates = re.findall(r'href\s*=\s*["\'](https?://[^"\']+)["\']', html, re.I)
+    candidates += re.findall(r'https?://[a-z0-9.-]+', html, re.I)      # se i link non stanno in un href
+    for url in candidates:
+        host = (urlparse(url).hostname or "").lower().strip(".")
+        if host_re.match(host):
+            return "https://" + host + "/"
+    return None
+
+
+def perform_auto_update(site_key):
+    """Ritorna un dict: success, message e, se la ricerca e' stata saltata, skipped=True."""
+    key = (site_key or "").lower()
+    word = AUTO_SITES.get(key)
+    if not word:
+        return {"success": False, "message": f"Ricerca automatica non supportata per {site_key}."}
+    with domain_lock:
+        left = _manual_cooldown_left(key)
+        if left > 0:
+            mins = max(1, -(-int(left) // 60))
+            return {"success": False, "skipped": True,
+                    "message": "Hai cambiato il dominio a mano da meno di 10 minuti: "
+                               f"ricerca automatica non eseguita. Riprova tra {mins} min."}
+
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        new_url, problems = None, []
+        for page in LINK_PAGES:
+            name = urlparse(page).hostname or page
+            try:
+                resp = requests.get(page, headers=headers, timeout=15)
+            except requests.RequestException as e:
+                problems.append(f"{name}: non raggiungibile ({e.__class__.__name__})")
+                continue
+            if resp.status_code != 200:
+                problems.append(f"{name}: errore {resp.status_code}")
+                continue
+            new_url = _find_site_link(resp.text, word)
+            if new_url:
+                break
+            problems.append(f"{name}: nessun link trovato")
+        if not new_url:
+            return {"success": False, "message": "Dominio non trovato. " + "; ".join(problems) + "."}
+
+        try:
+            domains = _read_json(DOMAINS_FILE, {})
+            if not isinstance(domains, dict):
+                domains = {}
+            entry = domains.get(key)
+            if not isinstance(entry, dict):
+                entry = domains[key] = {}
+            host = urlparse(new_url).hostname
+            pinned = _pin_domains()
+            if (entry.get("full_url") or "").rstrip("/").lower() == new_url.rstrip("/"):
+                return {"success": True, "message": f"Il dominio in uso ({host}) è già l'ultimo disponibile!", "pinned": pinned}
+            entry["full_url"] = new_url
+            if "domain" in entry:
+                entry["domain"] = host.rsplit(".", 1)[-1]
+            _write_json(DOMAINS_FILE, domains)
+            return {"success": True, "message": f"Trovato e aggiornato al dominio: {host}", "pinned": pinned}
+        except OSError as e:
+            return {"success": False, "message": f"Impossibile salvare domains.json: {e}"}
+
+
+def perform_manual_update(site_key, value):
+    """Cambio a mano. `value` puo' essere solo l'estensione (pet) o il dominio completo (streamingcommunityz.build)."""
+    key = (site_key or "").lower()
+    raw = (value or "").strip().lower()
+    scheme = "https"
+    if "://" in raw:
+        parsed_in = urlparse(raw)
+        scheme = parsed_in.scheme if parsed_in.scheme in ("http", "https") else "https"
+        raw = parsed_in.hostname or ""
+    host_in = raw.split("/")[0].split("?")[0].strip(".")
+
+    with domain_lock:
+        domains = _read_json(DOMAINS_FILE, None)
+        if not isinstance(domains, dict):
+            return {"success": False, "error": "File domains.json non trovato", "code": 404}
+        entry = domains.get(key)
+        if not isinstance(entry, dict):
+            return {"success": False, "error": "Sito non trovato nel file JSON", "code": 404}
+
+        if _HOST_RE.match(host_in):                        # dominio completo
+            new_url = f"{scheme}://{host_in}/"
+        elif _LABEL_RE.match(host_in):                     # solo estensione: si cambia l'ultima parte dell'indirizzo attuale
+            current = urlparse(entry.get("full_url") or "")
+            parts = (current.hostname or "").split(".")
+            if len(parts) < 2:
+                return {"success": False, "code": 400,
+                        "error": "Indirizzo attuale non valido: scrivi il dominio completo (es. streamingcommunityz.build)."}
+            parts[-1] = host_in
+            netloc = ".".join(parts) + (f":{current.port}" if current.port else "")
+            new_url = f"{current.scheme or 'https'}://{netloc}/"
+        else:
+            return {"success": False, "code": 400,
+                    "error": "Scrivi un'estensione (es. pet) oppure il dominio completo (es. streamingcommunityz.build)."}
+
+        entry["full_url"] = new_url
+        if "domain" in entry:
+            entry["domain"] = (urlparse(new_url).hostname or "").rsplit(".", 1)[-1]
+        try:
+            _write_json(DOMAINS_FILE, domains)
+        except OSError as e:
+            return {"success": False, "error": f"Impossibile salvare domains.json: {e}", "code": 500}
+        _mark_manual(key)
+        pinned = _pin_domains()
+        return {"success": True, "pinned": pinned,
+                "message": f"Dominio salvato: {urlparse(new_url).hostname}"}
+
 
 # -------------------------------------------------------
 # Parsing progress yt-dlp
@@ -577,55 +731,19 @@ def get_status():
 
 @app.route('/api/auto_update_domain', methods=['POST'])
 def auto_update_domain_api():
-    data = request.json
-    sito = data.get('site')
-    success, message = perform_auto_update(sito)
-    return jsonify({"success": success, "message": message})
+    data = request.get_json(silent=True) or {}
+    return jsonify(perform_auto_update(data.get('site')))
 
 @app.route('/api/update_domain', methods=['POST'])
 def update_domain():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     sito = data.get('site')
-    nuovo_tld = data.get('new_domain')
-    if not sito or not nuovo_tld:
+    nuovo = data.get('new_domain')
+    if not sito or not nuovo:
         return jsonify({"success": False, "error": "Dati mancanti"}), 400
-    try:
-        if os.path.exists(DOMAINS_FILE):
-            with open(DOMAINS_FILE, 'r') as f:
-                domains = json.load(f)
-        else:
-            return jsonify({"success": False, "error": "File domains.json non trovato"}), 404
-
-        nuovo_tld = nuovo_tld.replace(".", "").replace("/", "").strip()
-        key = sito.lower()
-        if key not in domains or not isinstance(domains[key], dict):
-            return jsonify({"success": False, "error": "Sito non trovato nel file JSON"}), 404
-
-        vecchio_url = domains[key].get("full_url", "")
-        domains[key]["domain"] = nuovo_tld
-        if vecchio_url:
-            # Ricava il vecchio TLD direttamente dall'URL corrente (non da un campo
-            # "domain" separato, che spesso manca in domains.json e faceva fallire
-            # silenziosamente questo replace, lasciando full_url invariato).
-            parsed = urlparse(vecchio_url)
-            host_parts = (parsed.hostname or "").split(".")
-            if host_parts:
-                host_parts[-1] = nuovo_tld
-                new_host = ".".join(host_parts)
-                new_netloc = f"{new_host}:{parsed.port}" if parsed.port else new_host
-                new_path = parsed.path if parsed.path else "/"
-                domains[key]["full_url"] = urlunparse(parsed._replace(netloc=new_netloc, path=new_path))
-                if not domains[key]["full_url"].endswith("/"):
-                    domains[key]["full_url"] += "/"
-
-        with open(DOMAINS_FILE, 'w') as f:
-            json.dump(domains, f, indent=4)
-
-        return jsonify({"success": True, "message": f"Estensione manuale salvata: .{nuovo_tld}"})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    res = perform_manual_update(sito, nuovo)
+    return jsonify(res), (200 if res.get("success") else res.get("code", 400))
 
 if __name__ == '__main__':
-    threading.Thread(target=domain_updater_job, daemon=True).start()
     threading.Thread(target=cleanup_jobs, daemon=True).start()
     app.run(host='0.0.0.0', port=1337, threaded=True)
