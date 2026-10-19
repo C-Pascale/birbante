@@ -278,11 +278,11 @@
     $('.btn-label', btn).textContent = on ? 'Ricerca…' : 'Cerca';
   }
 
-  function doSearch(raw) {
+  function doSearch(raw, retry) {
     var query = (raw || '').trim();
     if (!query) { input.focus(); return; }
     S.query = query;
-    pushRecent(query, S.site);
+    if (!retry) pushRecent(query, S.site);
     var token = ++S.searchToken;
 
     S.results = [];
@@ -301,10 +301,13 @@
         S.results = Array.isArray(data) ? data : [];
         if (S.results.length === 0 || (S.results[0] && S.results[0].error)) {
           var err = S.results[0] && S.results[0].error;
-          openDomain({
+          var fail = {
             title: err ? 'Errore di connessione' : 'Nessun risultato: il dominio potrebbe essere bloccato',
             detail: err || ''
-          });
+          };
+          // StreamingCommunity: prima di arrendersi si cerca il dominio nuovo (una volta sola per ricerca)
+          if (!retry && S.site === 'streamingcommunity') { autoDomainThenRetry(query, token, fail); return; }
+          openDomain(fail);
           return;
         }
         $('#results-toolbar').hidden = false;
@@ -322,6 +325,32 @@
         if (token !== S.searchToken) return;
         setSearching(false);
         openDomain({ title: 'Errore del server locale', detail: '' });
+      });
+  }
+
+  /* Ricerca andata a vuoto: cerca il dominio nuovo e, se e' cambiato, ripete la ricerca. Non parte se il
+     dominio e' stato cambiato a mano da meno di 10 minuti (lo dice il server). */
+  function autoDomainThenRetry(query, token, fail) {
+    setSearching(true);
+    $('#results-eyebrow').textContent = 'Cerco il dominio nuovo…';
+    post('/api/auto_update_domain', { site: S.site }, true)
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (token !== S.searchToken) return;
+        setSearching(false);
+        if (data.success && data.changed) {
+          toast('success', 'Dominio aggiornato', data.message);
+          doSearch(query, true);
+          return;
+        }
+        var note = data.success ? data.message + ' Il sito potrebbe essere bloccato dalla tua rete.' : data.message;
+        fail.detail = [fail.detail, note].filter(Boolean).join(' · ');
+        openDomain(fail);
+      })
+      .catch(function () {
+        if (token !== S.searchToken) return;
+        setSearching(false);
+        openDomain(fail);
       });
   }
 
@@ -926,7 +955,7 @@
     setStatus('', 'Ricerca del nuovo dominio in corso…');
     label.textContent = 'Attendi…';
     btn.disabled = true;
-    post('/api/auto_update_domain', { site: S.site }, true)
+    post('/api/auto_update_domain', { site: S.site, force: true }, true)
       .then(function (r) { return r.json(); })
       .then(function (data) {
         label.textContent = 'Cerca in automatico';

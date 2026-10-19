@@ -50,8 +50,9 @@ def inject_asset():
 
 # -------------------------------------------------------
 # Dominio dei siti (domains.json)
-#  - la ricerca automatica parte solo quando si preme "Cerca in automatico" (niente controlli periodici)
-#  - se il dominio e' stato cambiato a mano da meno di 10 minuti, la ricerca non parte
+#  - la ricerca automatica parte solo (1) quando premi "Cerca in automatico", sempre, oppure
+#    (2) quando una ricerca di titoli non da' risultati; niente controlli periodici
+#  - nel caso (2), se il dominio e' stato cambiato a mano da meno di 10 minuti, non parte
 # -------------------------------------------------------
 CONF_DIR = os.path.dirname(DOMAINS_FILE)
 CONFIG_FILE = os.path.join(CONF_DIR, "config.json")                              # config di VibraVid
@@ -146,19 +147,21 @@ def _find_site_link(html, word):
     return None
 
 
-def perform_auto_update(site_key):
-    """Ritorna un dict: success, message e, se la ricerca e' stata saltata, skipped=True."""
+def perform_auto_update(site_key, force=False):
+    """Ritorna un dict: success, message, changed (domains.json modificato) e, se la ricerca e' stata saltata,
+    skipped=True. force=True e' il pulsante "Cerca in automatico": parte sempre. Senza force (ricerca di titoli
+    andata a vuoto) non parte se il dominio e' stato cambiato a mano da meno di 10 minuti."""
     key = (site_key or "").lower()
     word = AUTO_SITES.get(key)
     if not word:
         return {"success": False, "message": f"Ricerca automatica non supportata per {site_key}."}
     with domain_lock:
-        left = _manual_cooldown_left(key)
+        left = 0 if force else _manual_cooldown_left(key)
         if left > 0:
             mins = max(1, -(-int(left) // 60))
             return {"success": False, "skipped": True,
                     "message": "Hai cambiato il dominio a mano da meno di 10 minuti: "
-                               f"ricerca automatica non eseguita. Riprova tra {mins} min."}
+                               f"ricerca automatica non eseguita (riprova tra {mins} min o premi \"Cerca in automatico\")."}
 
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
         new_url, problems = None, []
@@ -189,12 +192,12 @@ def perform_auto_update(site_key):
             host = urlparse(new_url).hostname
             pinned = _pin_domains()
             if (entry.get("full_url") or "").rstrip("/").lower() == new_url.rstrip("/"):
-                return {"success": True, "message": f"Il dominio in uso ({host}) è già l'ultimo disponibile!", "pinned": pinned}
+                return {"success": True, "message": f"Il dominio in uso ({host}) è già l'ultimo disponibile!", "changed": False, "pinned": pinned}
             entry["full_url"] = new_url
             if "domain" in entry:
                 entry["domain"] = host.rsplit(".", 1)[-1]
             _write_json(DOMAINS_FILE, domains)
-            return {"success": True, "message": f"Trovato e aggiornato al dominio: {host}", "pinned": pinned}
+            return {"success": True, "message": f"Trovato e aggiornato al dominio: {host}", "changed": True, "pinned": pinned}
         except OSError as e:
             return {"success": False, "message": f"Impossibile salvare domains.json: {e}"}
 
@@ -732,7 +735,7 @@ def get_status():
 @app.route('/api/auto_update_domain', methods=['POST'])
 def auto_update_domain_api():
     data = request.get_json(silent=True) or {}
-    return jsonify(perform_auto_update(data.get('site')))
+    return jsonify(perform_auto_update(data.get('site'), force=bool(data.get('force'))))
 
 @app.route('/api/update_domain', methods=['POST'])
 def update_domain():
