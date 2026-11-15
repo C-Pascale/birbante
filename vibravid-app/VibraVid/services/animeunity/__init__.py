@@ -3,7 +3,6 @@
 import urllib.parse
 
 from rich.console import Console
-from rich.prompt import Prompt
 
 from VibraVid.services._base import Entries, EntriesManager, site_constants
 from VibraVid.services._base.site_search_manager import make_search_entrypoints
@@ -14,8 +13,6 @@ from .downloader import download_film, download_series
 
 indice = 1
 _useFor = "Anime"
-_db_upload = True
-msg = Prompt()
 console = Console()
 entries_manager = EntriesManager()
 table_show_manager = TVShowManager()
@@ -121,6 +118,7 @@ def process_results(records: list, seen_titles: set, entries_manager: EntriesMan
                     id=title_id,
                     slug=dict_title.get("slug"),
                     name=dict_title.get("name"),
+                    year=dict_title.get("year"),
                     type=dict_title.get("type"),
                     status=dict_title.get("status"),
                     episodes_count=dict_title.get("episodes_count"),

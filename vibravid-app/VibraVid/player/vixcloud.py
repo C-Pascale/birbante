@@ -8,11 +8,11 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 from bs4 import BeautifulSoup
 from rich.console import Console
 
-from VibraVid.utils.http_client import create_client, get_userAgent
+from VibraVid.utils.http_client import create_client, get_userAgent, get_with_retry
 
 console = Console()
 logger = logging.getLogger(__name__)
-ENABLE_VIXCLOUD_API_V2 = False
+ENABLE_VIXCLOUD_API_V2 = True
 
 
 class VideoSource:
@@ -26,11 +26,12 @@ class VideoSource:
             media_id (int, optional): Unique identifier for media item
             tmdb_data (dict, optional): TMDB data with 'id' key for API V2
         """
-        self.headers = {"user-agent": get_userAgent()}
+        self.headers = {}
         self.url = url
         self.is_series = is_series
         self.media_id = media_id
         self.iframe_src = None
+        self.iframe_page_url = None
         self.window_parameter = None
         self.canPlayFHD = False
         self.window_video = None
@@ -45,6 +46,12 @@ class VideoSource:
         else:
             self.tmdb_id = None
 
+    def _set_referer(self, referer: str | None) -> None:
+        """Set the Referer header so the target host sees a browser-like navigation."""
+        self.headers.pop("Referer", None)
+        if referer:
+            self.headers["Referer"] = referer
+
     def get_iframe(self, episode_id: int) -> None:
         """
         Retrieve iframe source for specified episode.
@@ -58,10 +65,16 @@ class VideoSource:
         if self.is_series:
             params = {"episode_id": episode_id, "next_episode": "1"}
 
+        watch_page = f"{self.url.rstrip('/')}/watch/{self.media_id}"
+        if self.is_series:
+            watch_page += f"?e={episode_id}"
+        self._set_referer(watch_page)
+
         try:
             with create_client(headers=self.headers) as client:
-                response = client.get(f"{self.url}/iframe/{self.media_id}", params=params)
+                response = get_with_retry(client, f"{self.url}/iframe/{self.media_id}", params=params, retries=1)
             response.raise_for_status()
+            self.iframe_page_url = response.url
 
             # Parse response with BeautifulSoup to get iframe source
             soup = BeautifulSoup(response.text, "html.parser")
@@ -105,12 +118,21 @@ class VideoSource:
         if self.tmdb_id is None:
             return
 
+        language = urlparse(self.url).path.rstrip("/").rsplit("/", 1)[-1]
+        if language not in {"it", "en"}:
+            language = "it"
+
         if self.is_series:
             if self.season_number is None or self.episode_number is None:
                 return
-            api_url = f"https://vixsrc.to/api/tv/{self.tmdb_id}/{self.season_number}/{self.episode_number}?lang=it"
+            vix_page = f"https://vixsrc.to/tv/{self.tmdb_id}/{self.season_number}/{self.episode_number}?lang={language}"
+            api_url = f"https://vixsrc.to/api/tv/{self.tmdb_id}/{self.season_number}/{self.episode_number}?lang={language}"
         else:
-            api_url = f"https://vixsrc.to/api/movie/{self.tmdb_id}?lang=it"
+            vix_page = f"https://vixsrc.to/movie/{self.tmdb_id}?lang={language}"
+            api_url = f"https://vixsrc.to/api/movie/{self.tmdb_id}?lang={language}"
+
+        self._set_referer(vix_page)
+        self.iframe_page_url = vix_page
 
         client = create_client(headers=self.headers)
         try:
@@ -129,15 +151,30 @@ class VideoSource:
         Fetch and process video content from iframe source.
         """
         try:
+            if self.iframe_page_url is None:
+                watch_page = f"{self.url.rstrip('/')}/watch/{self.media_id}"
+                if self.is_series and self.episode_id is not None:
+                    watch_page += f"?e={self.episode_id}"
+                self.iframe_page_url = watch_page
+
             if ENABLE_VIXCLOUD_API_V2 and self.tmdb_id is not None:
-                self._resolve_tmdb_embed_url()
+                try:
+                    self._resolve_tmdb_embed_url()
+                except Exception:
+                    logger.warning("TMDB player lookup unavailable; using the selected provider source")
+                    if not self.iframe_src:
+                        if self.is_series and self.episode_id is None:
+                            raise
+                        self.get_iframe(self.episode_id if self.is_series else self.media_id)
 
             # Fetch content from iframe source
             if self.iframe_src is not None:
+                self._set_referer(self.iframe_page_url)
                 with create_client(headers=self.headers) as client:
-                    response = client.get(self.iframe_src)
+                    response = get_with_retry(client, self.iframe_src, retries=1)
                 response.raise_for_status()
                 self.parse_script(script_text=response.text)
+                self._set_referer(self.iframe_src)
 
         except Exception as e:
             logger.error(f"Error getting content: {e}")
@@ -183,12 +220,10 @@ class VideoSourceAnime(VideoSource):
 
         Extends base VideoSource with anime-specific initialization
         """
+        super().__init__(url, is_series=False)
         self.headers = {"user-agent": get_userAgent()}
-        self.url = url
         self.src_mp4 = None
         self.master_playlist = None
-        self.iframe_src = None
-        self.tmdb_id = None
 
     def get_embed(self, episode_id: int, prefer_mp4: bool = True) -> str:
         """
@@ -208,6 +243,10 @@ class VideoSourceAnime(VideoSource):
             # Extract and clean embed URL
             embed_url = response.text.strip()
             self.iframe_src = embed_url
+
+            # The embed is normally loaded from the site's own page: send it as referer
+            self.iframe_page_url = f"{self.url.rstrip('/')}/"
+            self._set_referer(self.iframe_page_url)
 
             # Fetch video content using embed URL
             with create_client(headers=self.headers) as client:

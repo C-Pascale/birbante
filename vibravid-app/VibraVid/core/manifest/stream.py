@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 
 from VibraVid.core.drm.system import DRMType, _DRMSystems
 
+logger = logging.getLogger(__name__)
+
 
 def track_label(s) -> str:
     """Build a short human-readable label for a stream/track (DRM reporting, decrypt-failure logs)."""
@@ -29,9 +31,6 @@ def track_label(s) -> str:
         return "audio"
 
     return stype or "stream"
-
-
-logger = logging.getLogger(__name__)
 
 
 def format_duration(seconds: float) -> str:
@@ -94,6 +93,14 @@ class DRMInfo:
             self.pssh = pssh_base64
             self.drm_type = detected
             return
+
+        wrapped = _DRMSystems.wrap_bare_playready_header(pssh_base64)
+        if wrapped != pssh_base64:
+            logger.info("DRMInfo.set_pssh: detected bare PlayReady header, wrapping in PSSH box")
+            pssh_base64 = wrapped
+            drm_type_hint = DRMType.PLAYREADY
+            for kid in _DRMSystems.extract_kids_from_playready_pro(pssh_base64):
+                self.set_kid(kid)
 
         try:
             from uuid import UUID as _UUID
@@ -394,6 +401,7 @@ class Stream:
     # Subtitle / Audio flags
     forced: bool = False
     is_cc: bool = False
+    instream_id: str = ""
     is_sdh: bool = False
 
     # All types
@@ -418,6 +426,7 @@ class Stream:
     supports_live_decryption: bool = True  # Default True, parsers will set False when needed
     is_live: bool = False
     is_wvtt_mp4: bool = False
+    time_origin: float = 0.0  # subtitle cues sit on an absolute timeline starting here (seconds), subtracted at merge
     no_range_split: bool = False
 
     # ── Size estimation ───────────────────────────────────────────────────────
@@ -546,7 +555,13 @@ class Stream:
             Stream(subtitle | id='subs:ita-forced' | it-IT | VTT | [Forced])
         """
         try:
-            codec = self.get_short_codec() or self.codecs or None
+            short_codec = self.get_short_codec()
+            raw_codec = (self.codecs or "").strip() or None
+            if short_codec and raw_codec and short_codec.lower() != raw_codec.lower().split(",")[0]:
+                codec = f"{short_codec} ({raw_codec})"
+            else:
+                codec = short_codec or raw_codec
+            
             lang = self.resolved_language or self.language or None
             flags = self.get_flags_display() or None
             drm = self.drm.get_drm_display() if self.drm.is_encrypted() else None

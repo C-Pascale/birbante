@@ -30,10 +30,10 @@ nav:
   - Home: index.md
   - Configuration: configuration.md
   - CLI Usage: cli.md
-  - Supported Sites: supported-sites.md
   - Web GUI: gui.md
   - TUI: tui.md
   - Telegram Bot: telegram.md
+  - Remote Server: remote.md
   - ARR Integration: arr.md
   - Hooks: hooks.md
   - Docker: docker.md

@@ -4,16 +4,23 @@ import json
 import logging
 import os
 import queue
+import re
 import subprocess
 import tempfile
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from VibraVid.core.velora.util.formatting import format_size, format_speed, normalize_path_key, resolve_display_total
+from VibraVid.core.velora.util.formatting import (
+    SpeedWindow,
+    format_size,
+    format_speed,
+    normalize_path_key,
+    resolve_display_total,
+)
 from VibraVid.setup import get_velora_path
 
 logger = logging.getLogger("velora_bridge")
@@ -21,7 +28,8 @@ _QUEUE_SENTINEL = object()
 _EVENT_CB_LOCK = threading.Lock()
 _PROGRESS_CB_LOCK = threading.Lock()
 DEFAULT_WAIT_TIMEOUT_SECONDS = 900.0
-SPEED_WINDOW_SECONDS = 3.0
+_LOG_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_MAX_RAW_LOG_CHARS = 500
 
 
 def _safe_event_cb(event_cb: Callable[[dict[str, Any]], None] | None, event: dict[str, Any]) -> None:
@@ -126,12 +134,41 @@ def _format_header_keys(headers: dict[str, Any] | None) -> str:
     return ",".join(sorted(display_keys))
 
 
+
+def _redact_url_for_log(url: str) -> str:
+    """Log only a URL's scheme and host. Tokens may live in its path, query, fragment, or userinfo."""
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            return "[redacted URL]"
+        host = parsed.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{parsed.scheme.lower()}://{host}"
+    except (TypeError, ValueError):
+        return "[redacted URL]"
+
+
+def _redact_urls_in_text(value: object) -> str:
+    """Remove sensitive URL components from arbitrary downloader diagnostics."""
+    return _LOG_URL_RE.sub(lambda match: _redact_url_for_log(match.group()), str(value))
+
+
+def _describe_non_json_line(line: str) -> str:
+    """Describe a non-JSON Velora line for the log: the text itself unless it may carry a URL."""
+    text = line.strip()
+    if _LOG_URL_RE.search(text):
+        return f"line length: {len(line)}"
+    return text[:_MAX_RAW_LOG_CHARS]
+
+
 def _format_bridge_event(event: dict[str, Any]) -> str:
     """Format a Velora event dict into a human-readable string for logging."""
     event_name = (event.get("event") or "").lower()
-    label = event.get("display_label") or event.get("label") or event.get("task_key") or "download"
-    url = event.get("url") or ""
-    path = event.get("path") or ""
+    label = _redact_urls_in_text(event.get("display_label") or event.get("label") or event.get("task_key") or "download")
+    raw_url = event.get("url") or ""
+    url = _redact_url_for_log(str(raw_url)) if raw_url else ""
+    path = _redact_urls_in_text(event.get("path") or "")
     headers = _format_header_keys(event.get("headers") if isinstance(event.get("headers"), dict) else None)
     elapsed_seconds = event.get("elapsed_seconds")
 
@@ -169,7 +206,7 @@ def _format_bridge_event(event: dict[str, Any]) -> str:
         parts.extend(
             [
                 f"RETRY={event.get('attempt', '?')}/{event.get('retry_count', '?')}",
-                f"ERROR: {event.get('message', event.get('error', ''))}",
+                f"ERROR: {_redact_urls_in_text(event.get('message', event.get('error', '')))}",
                 f"in={float(elapsed_seconds):.1f}s" if isinstance(elapsed_seconds, (int, float)) else None,
             ]
         )
@@ -182,7 +219,7 @@ def _format_bridge_event(event: dict[str, Any]) -> str:
 
         parts.extend(
             [
-                f"ERROR: {event.get('message', '')}",
+                f"ERROR: {_redact_urls_in_text(event.get('message', ''))}",
                 f"RETRY={event.get('attempt', '?')}/{event.get('retry_count', '?')}"
                 if event.get("attempt") is not None
                 else None,
@@ -192,9 +229,11 @@ def _format_bridge_event(event: dict[str, Any]) -> str:
         return f"ERROR {label} | " + " | ".join(p for p in parts if p)
 
     if event_name == "cancelled":
-        return f"CANCELLED {label} | {event.get('message', 'Cancellation requested')}"
+        return f"CANCELLED {label} | {_redact_urls_in_text(event.get('message', 'Cancellation requested'))}"
 
-    return f"{event_name.upper() or 'EVENT'} {label} | {event}"
+    # Do not dump unexpected events: they may contain credentials or complete request headers.
+    return f"{event_name.upper() or 'EVENT'} {label}"
+
 
 
 def _normalize_event_task_key(event: dict[str, Any]) -> dict[str, Any]:
@@ -203,6 +242,17 @@ def _normalize_event_task_key(event: dict[str, Any]) -> dict[str, Any]:
         event["task_key"] = event.pop("_task_key")
 
     return event
+
+
+def _failure_event(event: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+    """Event for the progress UI when a segment retries/fails/is cancelled: plan defaults filled in, speed shown as ``ERR``."""
+    normalized_event = dict(event)
+    normalized_event.setdefault("task_key", plan.get("task_key", "download"))
+    normalized_event.setdefault("label", plan.get("label", ""))
+    normalized_event.setdefault("display_label", plan.get("display_label", ""))
+    normalized_event.setdefault("segments", "0/1")
+    normalized_event.setdefault("speed", "ERR")
+    return normalized_event
 
 
 def run_download_plan(
@@ -246,9 +296,8 @@ def run_download_plan(
     results: list[dict[str, Any]] = []
     done_count = 0
     total_bytes = 0
-    started_at = time.monotonic()
-    speed_window: deque[tuple[float, int]] = deque()
-    speed_window.append((started_at, 0))
+    shown_bytes = 0  # high-water mark of what the UI shows: in-flight bytes must not vanish when a segment completes
+    speed_meter = SpeedWindow()
 
     try:
         # Write plan to a temp file.
@@ -261,12 +310,8 @@ def run_download_plan(
             json.dump(plan, tmp, ensure_ascii=False)
             tmp.flush()
 
-        command = (
-            ["dotnet", binary_path, plan_path] if binary_path.lower().endswith(".dll") else [binary_path, plan_path]
-        )
-
         process = subprocess.Popen(
-            command,
+            [binary_path, plan_path],
             stdout=subprocess.PIPE,
             stdin=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -334,7 +379,7 @@ def run_download_plan(
             try:
                 event: dict[str, Any] = json.loads(line)
             except json.JSONDecodeError:
-                logger.info(f"Failed to decode JSON from Velora: {line}")
+                logger.info("Failed to decode Velora output as JSON (%s)", _describe_non_json_line(line))
                 continue
 
             # Enrich event with url/headers from the plan when missing.
@@ -357,13 +402,7 @@ def run_download_plan(
             if event_name == "retry":
                 logger.warning(_format_bridge_event(event))
                 if event_cb:
-                    normalized_event = dict(event)
-                    normalized_event.setdefault("task_key", plan.get("task_key", "download"))
-                    normalized_event.setdefault("label", plan.get("label", ""))
-                    normalized_event.setdefault("display_label", plan.get("display_label", ""))
-                    normalized_event.setdefault("segments", "0/1")
-                    normalized_event.setdefault("speed", "ERR")
-                    _safe_event_cb(event_cb, normalized_event)
+                    _safe_event_cb(event_cb, _failure_event(event, plan))
                 continue
 
             if event_name in {"error", "cancelled"}:
@@ -373,13 +412,7 @@ def run_download_plan(
                     logger.info(_format_bridge_event(event))
 
                 if event_cb:
-                    normalized_event = dict(event)
-                    normalized_event.setdefault("task_key", plan.get("task_key", "download"))
-                    normalized_event.setdefault("label", plan.get("label", ""))
-                    normalized_event.setdefault("display_label", plan.get("display_label", ""))
-                    normalized_event.setdefault("segments", "0/1")
-                    normalized_event.setdefault("speed", "ERR")
-                    _safe_event_cb(event_cb, normalized_event)
+                    _safe_event_cb(event_cb, _failure_event(event, plan))
                 continue
 
             if event_name == "progress":
@@ -387,14 +420,10 @@ def run_download_plan(
                     logger.debug(_format_bridge_event(event))
 
                 live_bytes = int(event.get("total_bytes") or 0)
-                display_bytes = max(total_bytes, live_bytes)  # monotonic merge; does NOT mutate the ledger
+                shown_bytes = max(shown_bytes, total_bytes, live_bytes)  # monotonic merge; does NOT mutate the ledger
+                display_bytes = shown_bytes
 
-                now = time.monotonic()
-                speed_window.append((now, display_bytes))
-                while len(speed_window) > 1 and now - speed_window[0][0] > SPEED_WINDOW_SECONDS:
-                    speed_window.popleft()
-                window_start_at, window_start_bytes = speed_window[0]
-                speed = (display_bytes - window_start_bytes) / max(now - window_start_at, 0.001)
+                speed = speed_meter.update(display_bytes)
                 _safe_progress_cb(progress_cb, done_count, total, display_bytes, speed)
 
                 progress_event = dict(event)
@@ -428,14 +457,10 @@ def run_download_plan(
                 done_count += 1
                 bytes_written = int(event.get("bytes") or 0)
                 total_bytes += bytes_written
+                shown_bytes = max(shown_bytes, total_bytes)
 
-                now = time.monotonic()
-                speed_window.append((now, total_bytes))
-                while len(speed_window) > 1 and now - speed_window[0][0] > SPEED_WINDOW_SECONDS:
-                    speed_window.popleft()
-                window_start_at, window_start_bytes = speed_window[0]
-                speed = (total_bytes - window_start_bytes) / max(now - window_start_at, 0.001)
-                _safe_progress_cb(progress_cb, done_count, total, total_bytes, speed)
+                speed = speed_meter.update(shown_bytes)
+                _safe_progress_cb(progress_cb, done_count, total, shown_bytes, speed)
 
                 progress_event = dict(event)
                 progress_event.setdefault("task_key", plan.get("task_key", "download"))
@@ -443,16 +468,20 @@ def run_download_plan(
                 progress_event.setdefault("display_label", plan.get("display_label", ""))
                 progress_event.setdefault("pct", int((done_count / total) * 100) if total else 100)
                 progress_event.setdefault("segments", f"{done_count}/{total}")
-                estimated_total = resolve_display_total(
-                    total_bytes, done_count, total,
-                    known_total=known_total,
-                    known_exact=known_exact,
+                estimated_total = max(
+                    resolve_display_total(
+                        total_bytes, done_count, total,
+                        known_total=known_total,
+                        known_exact=known_exact,
+                    ),
+                    shown_bytes,
                 )
-                progress_event.setdefault(
-                    "size",
-                    f"{format_size(total_bytes)}/{format_size(estimated_total)}"
+                
+                # Velora's own completed-event "size" is its ledger of finished segments: it would drop the in-flight bytes the last tick showed
+                progress_event["size"] = (
+                    f"{format_size(shown_bytes)}/{format_size(estimated_total)}"
                     if estimated_total
-                    else format_size(total_bytes),
+                    else format_size(shown_bytes)
                 )
                 progress_event.setdefault("final_size", format_size(bytes_written))
                 progress_event.setdefault("speed", format_speed(speed))
@@ -474,10 +503,12 @@ def run_download_plan(
             _safe_event_cb(event_cb, event)
 
         if process is not None:
+            stopped = bool(stop_check and stop_check())
+            wait_timeout = 5.0 if stopped else max(wait_timeout_seconds, 1.0)
             try:
-                return_code = process.wait(timeout=max(wait_timeout_seconds, 1.0))
+                return_code = process.wait(timeout=wait_timeout)
             except subprocess.TimeoutExpired:
-                logger.error(f"Velora wait timeout ({wait_timeout_seconds:.1f}s), terminating process tree")
+                logger.error(f"Velora wait timeout ({wait_timeout:.1f}s), terminating process tree")
                 _terminate_process_tree(process, graceful_timeout=2.0)
                 return_code = process.returncode
             if return_code not in (0, None):
@@ -506,15 +537,15 @@ def run_download_plan(
         # Join reader thread with longer timeout
         if reader_thread and reader_thread.is_alive():
             logger.debug("Waiting for reader thread...")
-            reader_thread.join(timeout=5.0)
+            reader_thread.join(timeout=2.0)
             if reader_thread.is_alive():
-                logger.warning("Reader thread didn't finish in 5s")
+                logger.warning("Reader thread didn't finish in 2s")
 
         # Join stop-watcher thread with longer timeout
         if stop_thread and stop_thread.is_alive():
             logger.debug("Waiting for stop-watcher thread...")
-            stop_thread.join(timeout=5.0)
+            stop_thread.join(timeout=2.0)
             if stop_thread.is_alive():
-                logger.warning("Stop-watcher thread didn't finish in 5s")
+                logger.warning("Stop-watcher thread didn't finish in 2s")
             if stop_thread.is_alive():
                 logger.warning("Stop-watcher thread did not finish within timeout — may be dangling")

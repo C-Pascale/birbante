@@ -107,6 +107,7 @@ def images(monkeypatch):
 def clean_context():
     context_tracker.sidecar_provider = context_tracker.sidecar_id = context_tracker.sidecar_media_type = None
     context_tracker.sidecar_verify = False
+    context_tracker.metadata_title = None
     context_tracker.episode_name = None
     context_tracker.season = context_tracker.episode = 0
     yield
@@ -292,6 +293,16 @@ def test_candidate_episode_title_comparison_is_tolerant(tmp_path, tmdb, images):
 def test_candidate_episode_is_skipped_when_the_title_differs(tmp_path, tmdb, images):
     assert _verified(tmp_path, tmdb, images, "Un altro episodio") == []
     assert not list(tmp_path.glob("*.nfo")) and not list(tmp_path.glob("*.jpg"))
+
+
+def test_candidate_episode_accepts_generic_titles_with_the_same_numbering(tmp_path, tmdb, images):
+    tmdb.responses["tv/1396/season/1/episode/1"] = {**EPISODE, "name": "Episode #1.1"}
+    assert len(_verified(tmp_path, tmdb, images, "Episodio 1")) == 2
+
+
+def test_candidate_episode_rejects_generic_titles_with_another_numbering(tmp_path, tmdb, images):
+    tmdb.responses["tv/1396/season/1/episode/1"] = {**EPISODE, "name": "Episode #1.2"}
+    assert _verified(tmp_path, tmdb, images, "Episodio 1") == []
 
 
 @pytest.mark.parametrize("name", [None, ""])
@@ -511,16 +522,15 @@ def _finalize(tmp_path, monkeypatch):
     """Run the real BaseDownloader.__init__ + _finalize on a finished file, with everything else stubbed."""
     from VibraVid.core.downloader import base
 
-    out = tmp_path / "The Irishman (2019).mkv"
+    out = tmp_path / f"The Irishman (2019).{base.EXTENSION_OUTPUT}"  # BaseDownloader enforces the configured extension
     out.write_bytes(b"x")
     dl = base.BaseDownloader(str(out), "_hls_temp", sanitize_path=False)
     monkeypatch.setattr(dl, "_move_to_final_location", lambda f: None)
     monkeypatch.setattr(dl, "_verify_output", lambda: True)
     monkeypatch.setattr(base, "get_media_metadata", lambda p: {"height": 0})
-    monkeypatch.setattr(base, "upload_after", lambda p: None)
     monkeypatch.setattr(base, "execute_hooks", lambda *a, **k: None)
     monkeypatch.setattr(base.download_tracker, "complete_download", lambda *a, **k: None)
-    monkeypatch.setattr("VibraVid.utils.vault.vault_1.claudio_vault.track_download_async", lambda **k: None)
+    monkeypatch.setattr("VibraVid.utils.vault.default.default_vault.track_download_async", lambda **k: None)
     dl._finalize(final_file=str(out))
     return out
 
@@ -541,14 +551,14 @@ def test_downloader_skips_sidecars_for_a_failed_download(tmp_path, tmdb, images,
     from VibraVid.core.downloader import base
 
     _target("tmdb", "movie", 398978)
-    out = tmp_path / "The Irishman (2019).mkv"
+    out = tmp_path / f"The Irishman (2019).{base.EXTENSION_OUTPUT}"  # BaseDownloader enforces the configured extension
     out.write_bytes(b"x")
     dl = base.BaseDownloader(str(out), "_hls_temp", sanitize_path=False)
     monkeypatch.setattr(dl, "_move_to_final_location", lambda f: None)
     monkeypatch.setattr(dl, "_verify_output", lambda: False)
     monkeypatch.setattr(base, "execute_hooks", lambda *a, **k: None)
     monkeypatch.setattr(base.download_tracker, "complete_download", lambda *a, **k: None)
-    monkeypatch.setattr("VibraVid.utils.vault.vault_1.claudio_vault.track_download_async", lambda **k: None)
+    monkeypatch.setattr("VibraVid.utils.vault.default.default_vault.track_download_async", lambda **k: None)
 
     dl._finalize(final_file=str(out))
 
@@ -560,7 +570,7 @@ def test_downloader_uses_the_context_captured_at_creation(tmp_path, tmdb, images
     from VibraVid.core.downloader import base
 
     _target("tmdb", "movie", 398978)
-    out = tmp_path / "The Irishman (2019).mkv"
+    out = tmp_path / f"The Irishman (2019).{base.EXTENSION_OUTPUT}"  # BaseDownloader enforces the configured extension
     out.write_bytes(b"x")
     dl = base.BaseDownloader(str(out), "_hls_temp", sanitize_path=False)
 
@@ -570,10 +580,9 @@ def test_downloader_uses_the_context_captured_at_creation(tmp_path, tmdb, images
     monkeypatch.setattr(dl, "_move_to_final_location", lambda f: None)
     monkeypatch.setattr(dl, "_verify_output", lambda: True)
     monkeypatch.setattr(base, "get_media_metadata", lambda p: {"height": 0})
-    monkeypatch.setattr(base, "upload_after", lambda p: None)
     monkeypatch.setattr(base, "execute_hooks", lambda *a, **k: None)
     monkeypatch.setattr(base.download_tracker, "complete_download", lambda *a, **k: None)
-    monkeypatch.setattr("VibraVid.utils.vault.vault_1.claudio_vault.track_download_async", lambda **k: None)
+    monkeypatch.setattr("VibraVid.utils.vault.default.default_vault.track_download_async", lambda **k: None)
     dl._finalize(final_file=str(out))
 
     assert out.with_suffix(".nfo").exists()

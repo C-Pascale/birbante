@@ -13,42 +13,48 @@ from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.widgets import (
     Button,
-    Header,
     ListItem,
     ListView,
     LoadingIndicator,
+    OptionList,
     SelectionList,
     Static,
 )
 from textual.widgets._selection_list import Selection
 
-from VibraVid.tui import bridge
+from VibraVid.tui import artwork, bridge
 from VibraVid.tui.i18n import t
 from VibraVid.tui.screens.range_modal import RangeSelectModal
+from VibraVid.tui.widgets.cover import CoverImage
 from VibraVid.tui.widgets.custom_footer import CustomFooter
 from VibraVid.tui.widgets.range_selection_list import RangeSelectionList, parse_range_expression
+from VibraVid.tui.widgets.topbar import TopBar
 
 logger = logging.getLogger(__name__)
 
 
-def compact_ranges(numbers: set[int], total: int) -> str:
-    """Compact a set of ints into the CLI DSL: [1,2,3,5] -> '1-3,5'; all -> '*'."""
-    if not numbers:
+def compact_ranges(numbers: set[int | str], total: int) -> str:
+    """Compact a set of numbers into a range expression (e.g. 1,2,3,5,6 -> 1-3,5-6)."""
+    texts = {str(n) for n in numbers}
+    if not texts:
         return ""
-    ordered = sorted(set(numbers))
-    if len(ordered) >= total > 0:
+    if len(texts) >= total > 0:
         return "*"
 
+    ordered = sorted(int(t) for t in texts if t.isdigit())
+    others = sorted(t for t in texts if not t.isdigit())
+    
     parts = []
-    start = prev = ordered[0]
-    for n in ordered[1:]:
-        if n == prev + 1:
-            prev = n
-            continue
+    if ordered:
+        start = prev = ordered[0]
+        for n in ordered[1:]:
+            if n == prev + 1:
+                prev = n
+                continue
+            parts.append(str(start) if start == prev else f"{start}-{prev}")
+            start = prev = n
         parts.append(str(start) if start == prev else f"{start}-{prev}")
-        start = prev = n
-    parts.append(str(start) if start == prev else f"{start}-{prev}")
-    return ",".join(parts)
+    return ",".join(parts + others)
 
 
 class TitleDetailScreen(Screen):
@@ -60,6 +66,8 @@ class TitleDetailScreen(Screen):
         Binding("r", "range_select_modal", t("range_selection")),
         Binding("v", "toggle_visual_anchor", t("visual_range")),
         Binding("i", "invert_episodes", t("invert_selection")),
+        Binding("g", "toggle_season", t("toggle_season")),
+        Binding("space", "toggle_season_if_listed", t("toggle_season"), show=False),
     ]
 
     def __init__(
@@ -87,29 +95,33 @@ class TitleDetailScreen(Screen):
         return bool(getattr(self._item, "is_movie", False) or getattr(self._item, "is_song", False))
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield TopBar(str(getattr(self._item, "name", "?")), self._site)
         with Vertical(id="detail-panel"):
-            yield Static(str(getattr(self._item, "name", "?")), classes="detail-title")
-            yield Static(self._meta_line(), classes="detail-meta")
-            yield Static(self._desc_line(), classes="detail-meta")
-            with Vertical(id="series-area"):
-                yield Static(t("seasons_episodes_title"), classes="panel-title")
-                yield LoadingIndicator(id="seasons-loading")
-                with Horizontal(id="series-browser"):
-                    with Vertical(id="providers-box"):
-                        yield Static(t("providers"), classes="box-title")
-                        yield ListView(id="providers")
-                    with Vertical(id="seasons-box"):
-                        yield Static(t("seasons"), classes="box-title")
-                        yield ListView(id="seasons")
-                    with Vertical(id="episodes-box"):
-                        yield Static(t("episodes"), classes="box-title")
-                        yield RangeSelectionList(id="episodes")
-                yield Static("", id="dsl-preview", classes="dsl-preview")
-                with Horizontal(id="actions-row"):
-                    yield Button(t("download_selected_episodes"), id="dl", variant="primary")
-                    yield Button(t("add_to_queue"), id="queue")
-        yield CustomFooter()
+            with Horizontal(id="detail-head"):
+                yield CoverImage(max_cells=(40, 18), reserve=18, id="detail-cover")
+                # the seasons/episodes browser sits beside the cover, not below it: a tall cover would push it off screen
+                with Vertical(id="detail-info"):
+                    yield Static(str(getattr(self._item, "name", "?")), classes="detail-title")
+                    yield Static(self._meta_line(), classes="detail-meta")
+                    yield Static(self._desc_line(), classes="detail-meta")
+                    with Vertical(id="series-area"):
+                        yield Static(t("seasons_episodes_title"), classes="panel-title")
+                        yield LoadingIndicator(id="seasons-loading")
+                        with Horizontal(id="series-browser"):
+                            with Vertical(id="providers-box"):
+                                yield Static(t("providers"), classes="box-title")
+                                yield ListView(id="providers")
+                            with Vertical(id="seasons-box"):
+                                yield Static(t("seasons"), classes="box-title")
+                                yield ListView(id="seasons")
+                            with Vertical(id="episodes-box"):
+                                yield Static(t("episodes"), classes="box-title")
+                                yield RangeSelectionList(id="episodes")
+                        yield Static("", id="dsl-preview", classes="dsl-preview")
+                        with Horizontal(id="actions-row"):
+                            yield Button(t("download_selected_episodes"), id="dl", variant="primary")
+                            yield Button(t("add_to_queue"), id="queue")
+        yield CustomFooter([("g", t("toggle_season")), ("a", t("select_all")), ("u", t("clear_selection")), ("r", t("range_selection")), ("v", t("visual_range")), ("i", t("invert_selection"))])
 
     def _meta_line(self) -> str:
         parts = [
@@ -128,7 +140,15 @@ class TitleDetailScreen(Screen):
         desc = str(getattr(self._item, "desc", "") or "").strip()
         return desc[:300] + ("..." if len(desc) > 300 else "") if desc else ""
 
+    def _show_cover(self, season: int | None = None, episode: int | None = None, own_image: str | None = None) -> None:
+        """Cover of the title, of one season or of one episode: the service's own image (a song's, an album track's) or TMDB and the other providers."""
+        item, site = self._item, self._site
+        self.query_one("#detail-cover", CoverImage).show(
+            lambda: artwork.cover_url(item, site, season=season, episode=episode, own_image=own_image)
+        )
+
     def on_mount(self) -> None:
+        self._show_cover()
         if self._is_single:
             self.query_one("#series-area", Vertical).display = False
             self.query_one("#dsl-preview", Static).update("selections = None (single item)")
@@ -165,6 +185,7 @@ class TitleDetailScreen(Screen):
         self._item = p_item
 
         self.query_one(".detail-meta", Static).update(self._meta_line())
+        self._show_cover()
 
         self.query_one("#seasons", ListView).clear()
         self.query_one("#episodes", SelectionList).clear_options()
@@ -218,6 +239,38 @@ class TitleDetailScreen(Screen):
             self.query_one("#dl", Button).focus()
 
     # ── Episode Selection Shortcuts (a / u) ──────────────────────────────
+
+    def action_toggle_season(self) -> None:
+        """Shortcut 'S' (or space on the seasons list): select every episode of the highlighted season, or clear it when it is already whole."""
+        if self._current_season is None or self._is_single:
+            return
+        episodes: RangeSelectionList = self.query_one("#episodes", RangeSelectionList)
+        total = self._season_episode_count(self._current_season)
+        if total and len(episodes.selected) >= total:
+            episodes.deselect_all()
+        else:
+            episodes.select_all()
+
+    def action_toggle_season_if_listed(self) -> None:
+        """Space picks the whole season only from the seasons list: on the episodes it toggles that one episode."""
+        if isinstance(self.focused, ListView) and self.focused.id == "seasons":
+            self.action_toggle_season()
+
+    def _season_label(self, season) -> str:
+        """``S2  ·  10 ep``, ``S2  ·  3/10 ep`` once some are picked, ``✓ S2  ·  10/10 ep`` when the whole season is."""
+        count = len(getattr(season, "episodes", []) or [])
+        picked = len(self._episode_selections.get(season.number, ()))
+        if picked and picked >= count:
+            return f"[bold green]✓[/] S{season.number}  ·  {picked}/{count} ep"
+        if picked:
+            return f"S{season.number}  ·  {picked}/{count} ep"
+        return f"S{season.number}  ·  {count} ep"
+
+    def _refresh_season_labels(self) -> None:
+        for item in self.query_one("#seasons", ListView).children:
+            season = getattr(item, "season_payload", None)
+            if season is not None:
+                item.query_one(Static).update(self._season_label(season))
 
     def action_select_all_episodes(self) -> None:
         """Shortcut 'a': Select all episodes in current season."""
@@ -322,9 +375,7 @@ class TitleDetailScreen(Screen):
                 return
 
             for season in self._seasons:
-                count = len(getattr(season, "episodes", []) or [])
-                label = f"S{season.number}  ·  {count} ep"
-                item = ListItem(Static(label))
+                item = ListItem(Static(self._season_label(season)))
                 item.season_payload = season
                 season_list.append(item)
             season_list.index = 0
@@ -342,6 +393,16 @@ class TitleDetailScreen(Screen):
             label = f"E{ep.number}  ·  {getattr(ep, 'name', '') or 'Episode'}"
             episodes.add_option(Selection(label, ep.number, initial_state=ep.number in selected))
         self._update_dsl()
+        self._show_cover(season=season.number, own_image=getattr(season, "image", None))
+
+    @on(OptionList.OptionHighlighted, "#episodes")
+    def _on_episode_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        season = next((s for s in self._seasons if s.number == self._current_season), None)
+        number = getattr(event.option, "value", None)
+        if season is None or number is None:
+            return
+        episode = next((e for e in (getattr(season, "episodes", []) or []) if e.number == number), None)
+        self._show_cover(season=season.number, episode=number, own_image=getattr(episode, "image", None) or getattr(season, "image", None))
 
     @on(ListView.Highlighted, "#seasons")
     def _on_season_highlighted(self, event: ListView.Highlighted) -> None:
@@ -355,6 +416,7 @@ class TitleDetailScreen(Screen):
             return
         selected = set(self.query_one("#episodes", SelectionList).selected)
         self._episode_selections[self._current_season] = selected
+        self._refresh_season_labels()
         self._update_dsl()
 
     # ── DSL preview ───────────────────────────────────────────────────────
@@ -388,6 +450,7 @@ class TitleDetailScreen(Screen):
     def _on_download(self) -> None:
         if self._is_single:
             self._start_download_worker(None, None)
+            self.app.action_open_area("downloads")
         else:
             picked = {s: eps for s, eps in self._episode_selections.items() if eps}
             if not picked:
@@ -404,6 +467,7 @@ class TitleDetailScreen(Screen):
                 season_str = seasons
                 episode_str = "*" if all_full else "1-*"
             self._start_download_worker(season_str, episode_str)
+            self.app.action_open_area("downloads")
 
     @work(thread=True, exclusive=True, group="download")
     def _start_download_worker(self, season: str | None, episodes: str | None) -> None:
@@ -425,17 +489,10 @@ class TitleDetailScreen(Screen):
 
     @on(Button.Pressed, "#queue")
     def _on_queue(self) -> None:
-        import uuid
 
         from VibraVid.cli.command.equivalent_command import EquivalentCommandBuilder
-        from VibraVid.cli.command.queue import (
-            _PROCESS_TAG,
-            _load_queue,
-            _now_iso,
-            _queue_path,
-            _QueueLock,
-            _save_queue,
-        )
+        from VibraVid.cli.command.queue import enqueue_argv
+        from VibraVid.tui.screens.search import _pick_options
 
         search_term = str(getattr(self._item, "name", "") or getattr(self._item, "title", "") or "")
         season_str = None
@@ -461,34 +518,18 @@ class TitleDetailScreen(Screen):
         argv = builder.build_argv_from_params(
             site=self._site,
             search=search_term,
-            item="1",
+            item="0",
             season=season_str,
             episode=episode_str,
+            options=_pick_options(self._item),
         )
 
         if not argv:
             self.app.notify(t("could_not_build_cmd_queue"), severity="error")
             return
 
-        tag = _PROCESS_TAG
-        path = _queue_path(tag)
-        item = {
-            "id": uuid.uuid4().hex[:8],
-            "argv": argv,
-            "status": "pending",
-            "tag": tag,
-            "enqueued_at": _now_iso(),
-            "started_at": None,
-            "finished_at": None,
-            "returncode": None,
-            "attempts": 0,
-        }
-
         try:
-            with _QueueLock(path):
-                data = _load_queue(path)
-                data.setdefault("items", []).append(item)
-                _save_queue(path, data)
+            item = enqueue_argv(argv)
             self.app.notify(t("added_item_to_queue_msg", id=item['id'], title=search_term[:25]), severity="information")
         except Exception as e:
             logger.exception("Failed to enqueue item")

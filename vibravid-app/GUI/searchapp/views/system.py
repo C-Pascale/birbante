@@ -10,6 +10,8 @@ from django.views.decorators.http import require_http_methods
 
 from VibraVid.utils import config_manager
 
+from .. import services_admin
+from ..security import require_service_upload
 from ._shared import _UPDATE_CHECK_TTL, _update_check_cache
 
 logger = logging.getLogger(__name__)
@@ -18,7 +20,7 @@ logger = logging.getLogger(__name__)
 @require_http_methods(["GET"])
 def registry_status(request: HttpRequest) -> JsonResponse:
     """Diagnostic endpoint: report what the GUI service registry currently knows."""
-    from GUI.searchapp import api as gui_api_module
+    from searchapp import api as gui_api_module
 
     api_dir = os.path.dirname(gui_api_module.__file__)
     static_stubs = sorted(
@@ -33,7 +35,7 @@ def registry_status(request: HttpRequest) -> JsonResponse:
             full = os.path.join(services_dir, entry)
             if entry.startswith("_") or entry.startswith("."):
                 continue
-            if os.path.isdir(full) and os.path.isfile(os.path.join(full, "__init__.py")):
+            if os.path.isdir(full) and services_admin.is_service_dir(full):
                 services_on_disk.append(entry.lower())
 
     loaded = sorted(gui_api_module.get_available_sites())
@@ -57,7 +59,7 @@ def registry_status(request: HttpRequest) -> JsonResponse:
 @require_http_methods(["GET"])
 def site_cli_options_schema(request: HttpRequest) -> JsonResponse:
     """Describe the custom CLI options a given site's register_cli_args() exposes."""
-    from ._shared import get_site_extra_args_schema
+    from ._shared import get_site_extra_args_schema, get_site_login_status
 
     site = (request.GET.get("site") or "").strip()
     if not site:
@@ -65,11 +67,12 @@ def site_cli_options_schema(request: HttpRequest) -> JsonResponse:
 
     try:
         args = get_site_extra_args_schema(site)
+        login = get_site_login_status(site)
     except Exception as exc:
         logger.exception("Failed to load CLI options schema for site '%s'", site)
         return JsonResponse({"error": str(exc)}, status=500)
 
-    return JsonResponse({"args": args})
+    return JsonResponse({"args": args, "login": login})
 
 
 @require_http_methods(["POST"])
@@ -108,7 +111,11 @@ def check_updates(request: HttpRequest) -> JsonResponse:
     """Return current and latest version info, with a 1-hour in-memory cache."""
     import urllib.request
 
+    from VibraVid.utils.upload.update import auto_check_enabled
     from VibraVid.utils.upload.version import __version__
+
+    if not auto_check_enabled():
+        return JsonResponse({"disabled": True})
 
     cached = _update_check_cache
     if cached and time.monotonic() - cached.get("ts", 0) < _UPDATE_CHECK_TTL:
@@ -158,6 +165,26 @@ def trigger_binaries_update(request: HttpRequest) -> JsonResponse:
 
 
 @require_http_methods(["POST"])
+@require_service_upload
+def refresh_external_import(request: HttpRequest) -> JsonResponse:
+    """Check the git sources of `imp_service` now, apply any newer commit and reload the services."""
+    from VibraVid.services._base.site_loader import refresh_external_sources
+
+    from .settings_view import _reload_service_registries
+
+    try:
+        results = refresh_external_sources()
+        if any(r["updated"] for r in results):
+            for err in _reload_service_registries([]):
+                logger.warning("imp_service reload: %s", err)
+    except Exception as exc:
+        logger.exception("External import refresh failed")
+        return JsonResponse({"success": False, "message": str(exc)}, status=500)
+
+    return JsonResponse({"success": True, "results": results})
+
+
+@require_http_methods(["POST"])
 def trigger_update(request: HttpRequest) -> JsonResponse:
     """Perform an in-app update appropriate to how VibraVid is running."""
     from ..self_update import perform_update
@@ -172,5 +199,5 @@ def trigger_update(request: HttpRequest) -> JsonResponse:
 
 __all__ = [
     'registry_status', 'site_cli_options_schema', 'reload_config',
-    'check_updates', 'trigger_binaries_update', 'trigger_update',
+    'check_updates', 'trigger_binaries_update', 'refresh_external_import', 'trigger_update',
 ]

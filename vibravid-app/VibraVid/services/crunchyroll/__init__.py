@@ -1,13 +1,13 @@
 # 16.03.25
 
 import re
+import sys
 
 from rich.console import Console
-from rich.prompt import Prompt
 
 from VibraVid.services._base import Entries, EntriesManager, site_constants
 from VibraVid.services._base.site_search_manager import make_search_entrypoints
-from VibraVid.utils import TVShowManager, config_manager
+from VibraVid.utils import TVShowManager, config_manager, disk_cache
 
 from .client import CrunchyrollClient
 from .downloader import download_film, download_series
@@ -15,7 +15,6 @@ from .scrapper import GetSerieInfo
 
 indice = 5
 _useFor = "Anime"
-msg = Prompt()
 console = Console()
 entries_manager = EntriesManager()
 table_show_manager = TVShowManager()
@@ -50,7 +49,6 @@ def _resolve_url_to_item(url: str):
         console.print(f"[red]Error resolving Crunchyroll URL: {e}")
         return None
 
-    console.print(f"[cyan]Detected series from URL: [green]{name}")
     return {"id": series_id, "name": name, "type": "tv", "url": f"https://www.crunchyroll.com/series/{series_id}", "image": None}
 
 
@@ -67,17 +65,27 @@ def title_search(query: str) -> int:
     entries_manager.clear()
     table_show_manager.clear()
 
-    if not config_manager.login.get("crunchyroll", "device_id") or not config_manager.login.get("crunchyroll", "etp_rt"):
-        console.print(
-            "[yellow]\nWarning: Crunchyroll device_id/etp_rt are not set, search will return no results for this site.\n"
-            "[yellow]Set them in [cyan]Conf/login.json[/cyan] under [cyan]crunchyroll.device_id[/cyan] and [cyan]crunchyroll.etp_rt[/cyan]."
-        )
+    device_id = config_manager.login.get("crunchyroll", "device_id", default="")
+    etp_rt = config_manager.login.get("crunchyroll", "etp_rt", default="")
+    has_tv_login = bool(config_manager.login.get("crunchyroll", "email", default="") and config_manager.login.get("crunchyroll", "password", default=""))
+    has_cache = any(
+        isinstance(cached, dict) and (cached.get("access_token") or cached.get("refresh_token"))
+        for cached in (disk_cache.load("crunchyroll", "token"), disk_cache.load("crunchyroll", "token_tv"))
+    )
+    if not (device_id or etp_rt or has_cache or has_tv_login or sys.stdin.isatty()):
+        console.print("[yellow]\nWarning: Crunchyroll has no login (TV pair code, email/password or device_id/etp_rt), search will return no results for this site.\n")
         return 0
 
     client = CrunchyrollClient()
-    if not client.start():
-        console.print("[red] Failed to authenticate with Crunchyroll.")
-        raise Exception("Failed to authenticate with Crunchyroll.")
+    try:
+        client._ensure_token()
+    except Exception as e:
+        console.print(f"[red] Failed to authenticate with Crunchyroll: {e}")
+        try:
+            client.close()
+        except Exception:
+            pass
+        return 0
 
     api_url = f"{client.api_base_url}/content/v2/discover/search"
     params = {

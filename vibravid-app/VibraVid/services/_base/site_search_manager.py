@@ -5,9 +5,10 @@ from collections.abc import Callable
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Prompt
 
-from VibraVid.core.downloader.base import DownloadResult
+from VibraVid.core.downloader.base import DownloadCancelled, DownloadResult
 from VibraVid.core.ui.tracker import context_tracker
 from VibraVid.services._base import Entries, EntriesManager, metadata, tmdb_artwork
 from VibraVid.services._base.site_costant import site_constants
@@ -18,6 +19,7 @@ msg = Prompt()
 logger = logging.getLogger(__name__)
 available_colors = ["red", "magenta", "yellow", "cyan", "green", "blue", "white"]
 column_to_hide = [
+    "Asset_id",
     "Slug",
     "Sub_ita",
     "First_air_date",
@@ -31,7 +33,10 @@ column_to_hide = [
     "Desc",
     "Genres",
     "Duration",
-    "Tmdb_id"
+    "Tmdb_id",
+    "Is_linear",
+    "Competition",
+    "Sport"
 ]
 
 
@@ -41,6 +46,9 @@ def _set_sidecar_target(media_type: str, select_title) -> None:
     context_tracker.sidecar_id = None
     context_tracker.sidecar_media_type = media_type
     context_tracker.sidecar_verify = False
+    context_tracker.metadata_title = select_title
+    context_tracker.metadata_provider = None
+    context_tracker.metadata_id = None
     if not tmdb_artwork.sidecars_enabled():
         return
 
@@ -107,9 +115,16 @@ def _handle_download_result(result: Any) -> None:
     """Print a download error message when a downloader returns one."""
     if result is None:
         return
+    
     err = DownloadResult.from_raw(result).error
-    if err:
-        console.print(f"[red]{err}")
+    if not err:
+        return
+    
+    if str(err).strip().lower() == "cancelled":
+        console.print("[yellow]Download cancelled by user.")
+        raise DownloadCancelled("Download cancelled by user.")
+    
+    console.print(f"[red]{escape(str(err))}", soft_wrap=True)
 
 
 def _parse_index_selection(cmd_insert: str, max_count: int) -> list[int]:
@@ -157,11 +172,6 @@ def get_select_title(table_show_manager, media_search_manager):
         list[Entries]: The selected media items, or None if no selection is made or an error occurs.
     """
     if not media_search_manager.media_list:
-        return None
-
-    if not media_search_manager.media_list:
-        console.print("\n[red]No media items available.")
-        logger.info("No media items available for selection.")
         return None
 
     first_media_item = media_search_manager.media_list[0]
@@ -517,7 +527,7 @@ def make_search_entrypoints(
     Only the parts that actually vary per service are parameters: the
     ``download_*`` callables, an optional ``resolve_url`` prestep (``--url`` ->
     ``direct_item``), and — for the couple of services with bespoke routing
-    (e.g. monochrome album/song) — a ``process_result`` override.
+    — a ``process_result`` override.
 
     Canonical minimal call: ``services/streamingcommunity/__init__.py``.
 

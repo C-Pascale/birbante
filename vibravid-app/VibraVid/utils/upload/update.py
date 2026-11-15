@@ -1,18 +1,26 @@
 # 01.03.23
 
+import functools
+import hashlib
 import importlib.metadata
 import json
 import logging
 import os
+import platform
+import re
 import stat
 import sys
+import tempfile
+import time
+from pathlib import Path
 
 from rich.console import Console
 
 from VibraVid.setup import get_is_binary_installation
 from VibraVid.setup.binary_paths import binary_paths
-from VibraVid.utils import _startup_prefetch, config_manager
-from VibraVid.utils.http_client import create_client, get_headers
+from VibraVid.utils import config_manager
+from VibraVid.utils.console.message import SHOW, _cells, format_status, links_column
+from VibraVid.utils.http_client import create_client
 
 from .version import __author__, __title__
 from .version import __version__ as source_code_version
@@ -26,33 +34,112 @@ else:
 console = Console()
 logger = logging.getLogger(__name__)
 
-auto_update_check = config_manager.config.get_bool("DEFAULT", "auto_update_check")
-timeout = config_manager.config.get_int("REQUESTS", "timeout")
 _GENERIC_UPDATABLE_TOOLS = {
     "ffmpeg": ["ffmpeg", "ffprobe"],
     "flux": ["flux"],
     "dovi_tool": ["dovi_tool"],
-    "mkvtoolnix": ["mkvmerge", "mkvinfo"],
+    "mkvtoolnix": ["mkvmerge", "mkvinfo", "mkvpropedit"],
     "velora": ["velora"],
     "yt-dlp": ["yt-dlp"],
     "deno": ["deno"],
 }
+_RELEASE_URL = f"https://api.github.com/repos/{__author__}/{__title__}/releases/latest"
+_RELEASE_CACHE_TTL = 24 * 60 * 60
+_RELEASE_ERROR_TTL = 30 * 60
+_CHECK_TIMEOUT = 4
+_BINARY_CHECK_INTERVAL = 2 * 24 * 60 * 60
 
-def fetch_github_releases():
-    """Fetch releases data from GitHub API (sync)"""
-    prefetched = _startup_prefetch.collect("releases", timeout=timeout)
-    if prefetched is not None:
-        return prefetched
+_UPDATE_COMMANDS = {
+    "installer": "VibraVid -UP",
+    "source_code": "git pull && pip install -r requirements.txt --upgrade  (uv: uv sync --upgrade)",
+    "docker": "docker compose pull && docker compose up -d",
+}
 
-    url = f"https://api.github.com/repos/{__author__}/{__title__}/releases"
-    logger.info(f"Checking latest {__title__} release: {url}")
-    with create_client(headers=get_headers()) as client:
-        response = client.get(url)
-    return response.json()
+
+def _numeric_version(value: str) -> tuple[int, ...] | None:
+    """Only compare stable numeric release tags; never compare flattened strings."""
+    match = re.fullmatch(r"v?(\d+(?:\.\d+)*)", str(value).strip(), re.IGNORECASE)
+    return tuple(map(int, match.group(1).split("."))) if match else None
+
+
+def _newer_version(latest: str, current: str) -> bool:
+    left, right = _numeric_version(latest), _numeric_version(current)
+    if left is None or right is None:
+        return False
+    width = max(len(left), len(right))
+    return left + (0,) * (width - len(left)) > right + (0,) * (width - len(right))
+
+
+def _os_release_version() -> str | None:
+    try:
+        values = {}
+        for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                values[key] = value.strip().strip('"')
+        if values.get("ID") == "ubuntu":
+            return values.get("VERSION_ID")
+    except OSError:
+        pass
+    return None
+
+
+def _compatible_asset_names(system: str, arch: str, os_version: str | None) -> list[str]:
+    """CI build targets in priority order. Linux falls back to the oldest build (most compatible) on other distros."""
+    prefix = "VibraVid"
+    if system == "windows" and arch == "x64":
+        if os_version == "2025":
+            return [f"{prefix}_win_2025_x64.exe", f"{prefix}_win_2022_x64.exe"]
+        if os_version == "2022":
+            return [f"{prefix}_win_2022_x64.exe"]
+    if system == "linux" and arch == "x64":
+        if os_version == "24.04":
+            return [f"{prefix}_linux_24_04_x64", f"{prefix}_linux_22_04_x64"]
+        return [f"{prefix}_linux_22_04_x64"]
+    if system == "darwin":
+        if not os_version or not os_version.split(".")[0].isdigit():
+            return []
+        if arch == "x64" and os_version and int(os_version.split(".")[0]) >= 15:
+            return [f"{prefix}_mac_15_x64"]
+        if arch == "arm64" and os_version:
+            major = int(os_version.split(".")[0])
+            if major >= 26:
+                return [f"{prefix}_mac_26_arm64", f"{prefix}_mac_15_arm64"]
+            if major >= 15:
+                return [f"{prefix}_mac_15_arm64"]
+    return []
+
+
+def _local_platform() -> tuple[str, str, str | None]:
+    system, arch = binary_paths._detect_system(), binary_paths.arch
+    if system == "windows":
+        # Windows Server 2022 = 20348; Server 2025 = 26100. Also cover desktop Windows.
+        build = sys.getwindowsversion().build if hasattr(sys, "getwindowsversion") else 0
+        version = "2025" if build >= 26100 else "2022"
+    elif system == "linux":
+        version = _os_release_version()
+    else:
+        version = platform.mac_ver()[0] or None
+    return system, arch, version
+
+
+def pick_release_asset(assets: list[dict], system: str, arch: str, os_version: str | None = None) -> dict | None:
+    """Match the release's exact OS version and CPU architecture."""
+    if os_version is None:
+        detected_system, detected_arch, detected_version = _local_platform()
+        if system == detected_system and arch == detected_arch:
+            os_version = detected_version
+    by_name = {asset.get("name", "").lower(): asset for asset in assets}
+    for name in _compatible_asset_names(system, arch, os_version):
+        if name.lower() in by_name:
+            return by_name[name.lower()]
+    return None
 
 
 def get_execution_mode():
     """Get the execution mode of the application"""
+    if sys.platform.startswith("linux") and Path("/.dockerenv").exists():
+        return "docker"
     if get_is_binary_installation():
         return "installer"
 
@@ -66,56 +153,167 @@ def get_execution_mode():
     return "source_code"
 
 
+def update_command(mode: str) -> str:
+    """How to update for the given execution mode (see get_execution_mode)."""
+    return _UPDATE_COMMANDS.get(mode) or _UPDATE_COMMANDS["source_code"]
+
+
+def _current_version() -> str:
+    if get_is_binary_installation():
+        return source_code_version
+    try:
+        return importlib.metadata.version(__title__)
+    except importlib.metadata.PackageNotFoundError:
+        return source_code_version
+
+
+def _latest_release(*, force: bool = False, timeout: float = _CHECK_TIMEOUT) -> dict:
+    cache_dir = Path(config_manager.base_path) / ".cache"
+    cache_path = cache_dir / "vibravid_latest_release.json"
+    error_path = cache_dir / "vibravid_latest_release_error.json"
+    if not force:
+        try:
+            if time.time() - cache_path.stat().st_mtime < _RELEASE_CACHE_TTL:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and cached.get("tag_name"):
+                    return cached
+        except (OSError, ValueError, TypeError):
+            pass
+        try:
+            if time.time() - error_path.stat().st_mtime < _RELEASE_ERROR_TTL:
+                raise RuntimeError(json.loads(error_path.read_text(encoding="utf-8")).get("error", "GitHub unreachable"))
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    try:
+        with create_client(headers={"Accept": "application/vnd.github+json", "User-Agent": "VibraVid-Updater"}, timeout=timeout) as client:
+            response = client.get(_RELEASE_URL, timeout=timeout)
+            response.raise_for_status()
+            release = response.json()
+    except Exception as exc:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            error_path.write_text(json.dumps({"error": str(exc)}), encoding="utf-8")
+        except OSError:
+            pass
+        raise
+    error_path.unlink(missing_ok=True)
+    if not isinstance(release, dict) or not release.get("tag_name") or not isinstance(release.get("assets"), list):
+        raise ValueError("Invalid GitHub release metadata")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_path.parent, delete=False) as f:
+            temporary = Path(f.name)
+            json.dump(release, f)
+        os.replace(temporary, cache_path)
+    except OSError as exc:
+        logger.debug("Release cache could not be saved: %s", exc)
+    return release
+
+
+def auto_check_enabled() -> bool:
+    """`[DEFAULT] auto_check_update` (default on): automatic release check at start. Explicit checks (`--check-update`, buttons) ignore it."""
+    return config_manager.config.get_bool("DEFAULT", "auto_check_update", default=True)
+
+
+def check_for_updates(*, force: bool = False, timeout: float = _CHECK_TIMEOUT) -> dict:
+    """Read-only update check. Never downloads a release asset or changes the running app."""
+    mode = get_execution_mode()
+    current = _current_version()
+    result = {"available": False, "current": current, "latest": None, "release": None,
+              "asset": None, "mode": mode, "error": None}
+    try:
+        release = _latest_release(force=force, timeout=timeout)
+        latest = release["tag_name"]
+        result.update(latest=latest, release=release, available=_newer_version(latest, current))
+        if result["available"] and mode == "installer":
+            result["asset"] = pick_release_asset(release["assets"], *_local_platform())
+    except Exception as exc:
+        logger.debug("Update check unavailable: %s", exc)
+        result["error"] = str(exc)
+    return result
+
+
+def download_release_asset(asset: dict, *, destination: str | Path | None = None, timeout: float = 60) -> Path:
+    """Download to an adjacent .part file, verify GitHub's SHA-256 digest, then atomically rename.
+
+    Explicit caller action is required; this function never executes or installs the download.
+    """
+    from urllib.parse import urlparse
+
+    name = asset.get("name", "")
+    url = asset.get("browser_download_url", "")
+    parsed = urlparse(url)
+    if not name or name in {".", ".."} or name != Path(name).name or not re.fullmatch(r"[\w.\-]+", name):
+        raise ValueError("Unsafe release asset name")
+    if (parsed.scheme, parsed.netloc) != ("https", "github.com") or not parsed.path.startswith(
+        f"/{__author__}/{__title__}/releases/download/"
+    ):
+        raise ValueError("Unexpected release asset URL")
+    target = Path(destination) if destination is not None else Path.home() / "Downloads" / "VibraVid" / name
+    if target.resolve() == Path(sys.executable).resolve():
+        raise ValueError("Cannot overwrite the running executable")
+    digest = asset.get("digest") or ""
+    if digest and not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", digest):
+        raise ValueError("Unsupported release digest")
+    if not digest:
+        logger.warning("Release asset %s has no published SHA-256 digest; integrity not verified", name)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", prefix=target.name + ".", suffix=".part", dir=target.parent, delete=False) as file:
+            temporary = Path(file.name)
+            sha256 = hashlib.sha256()
+            downloaded_bytes = 0
+            with create_client(headers={"User-Agent": "VibraVid-Updater"}, timeout=timeout, follow_redirects=True) as client:
+                response = client.get(url, stream=True, timeout=timeout)
+                try:
+                    response.raise_for_status()
+                    for chunk in response.iter_content(chunk_size=256 * 1024):
+                        if chunk:
+                            file.write(chunk)
+                            sha256.update(chunk)
+                            downloaded_bytes += len(chunk)
+                finally:
+                    response.close()
+            if not downloaded_bytes or (asset.get("size") and downloaded_bytes != asset["size"]):
+                raise ValueError("Incomplete release asset download")
+            if digest and sha256.hexdigest().lower() != digest.split(":", 1)[1].lower():
+                raise ValueError("SHA-256 mismatch for downloaded release asset")
+        if os.name != "nt":
+            temporary.chmod(0o755)
+        os.replace(temporary, target)
+        return target
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def auto_update():
-    """Automatically update the binary to latest version"""
-    if not get_is_binary_installation():
+    """Explicit --update legacy behavior: download, then replace after process exit."""
+    if get_execution_mode() != "installer":
         console.print("[#E63946]Auto-update works only for binary installations")
         return False
 
     try:
         console.print("[#00BCD4]Checking for updates...")
-        releases = fetch_github_releases()
-        latest = releases[0]
-        latest_version = latest.get("name", "").replace("v", "").replace(".", "")
-
-        # Current version
-        try:
-            current = importlib.metadata.version(__title__)
-        except Exception:
-            current = source_code_version
-        current_version = str(current).replace("v", "").replace(".", "")
-
-        # Version comparison
-        if current_version == latest_version:
-            console.print(f"[#06A77D]Already on latest version: {current}")
+        check = check_for_updates(force=True)
+        if check["error"]:
+            raise RuntimeError(check["error"])
+        if not check["available"]:
+            console.print(f"[#06A77D]Already on latest version: {check['current']}")
             return False
-        console.print(f"[#FFD60A]Current: {current} -> Latest: {latest.get('name')}")
+        console.print(f"[#FFD60A]Current: {check['current']} -> Latest: {check['latest']}")
 
         # Find appropriate asset
         system = binary_paths._detect_system()
-        patterns = {"windows": ".exe", "linux": "linux", "darwin": "macos"}
-        pattern = patterns.get(system, "")
-
-        asset = None
-        for a in latest.get("assets", []):
-            if pattern in a["name"].lower():
-                asset = a
-                break
-        console.print(f"[#00BCD4]Downloading {asset['name']}...")
-
-        # Download
-        with create_client(headers=get_headers(), timeout=300, follow_redirects=True) as client:
-            response = client.get(asset["browser_download_url"])
-
-        if response.status_code != 200:
-            console.print("[#E63946]Download failed")
+        asset = check["asset"]
+        if asset is None:
+            console.print(f"[#E63946]No release asset found for {system} {binary_paths.arch}")
             return False
-
-        # Save new executable
+        console.print(f"[#00BCD4]Downloading {asset['name']}...")
         current_exe = sys.executable
         new_exe = current_exe + ".new"
-        with open(new_exe, "wb") as f:
-            f.write(response.content)
+        download_release_asset(asset, destination=new_exe)
         console.print("[#06A77D]Download completed!")
 
         # Write update script
@@ -176,7 +374,7 @@ def check_binary_update(tool: str, exec_names: list[str]) -> dict:
 
     local = binary_paths.get_local_tool_version(tool)
 
-    managed_dir = os.path.abspath(binary_paths.get_binary_directory())
+    managed_dir = os.path.abspath(binary_paths.get_tools_directory())
     ext = ".exe" if binary_paths.system == "windows" else ""
 
     if local is not None and local == remote:
@@ -226,15 +424,33 @@ def check_binary_update(tool: str, exec_names: list[str]) -> dict:
                 logger.info(f"{binary_name} resolved outside the managed binary directory; skipping")
                 continue
 
+            # Keep the old binary aside until the new one is in place: an interrupted download must not leave the tool uninstalled.
+            backup = path + ".old"
             try:
-                os.remove(path)
+                os.replace(path, backup)
             except OSError as e:
-                logger.warning(f"Failed to remove stale {binary_name}: {e}")
+                logger.warning(f"Failed to set aside stale {binary_name}: {e}")
                 continue
 
             binary_paths.invalidate_binary(binary_name)
+        else:
+            backup = None
 
-        if binary_paths.download_binary(tool, binary_name):
+        downloaded = None
+        try:
+            downloaded = binary_paths.download_binary(tool, binary_name)
+        finally:
+            if backup:
+                try:
+                    if downloaded:
+                        os.remove(backup)
+                    else:
+                        os.replace(backup, path)
+                        binary_paths.invalidate_binary(binary_name)
+                except OSError as e:
+                    logger.warning(f"Could not finalize {binary_name} update ({backup}): {e}")
+
+        if downloaded:
             updated_any = True
 
     # Only record the remote version once it has actually been installed/verified;
@@ -264,13 +480,25 @@ def check_binary_update(tool: str, exec_names: list[str]) -> dict:
     }
 
 
-def check_all_binaries_update() -> dict:
-    """Refresh every managed third-party binary published in AstraeLabs/Binary"""
+def _installed_in_managed_dir(exec_names: list[str], tool: str) -> bool:
+    ext = ".exe" if binary_paths.system == "windows" else ""
+    managed = os.path.abspath(binary_paths.get_tools_directory())
+    for name in exec_names:
+        path = binary_paths.get_binary_path(tool, f"{name}{ext}")
+        if path and os.path.dirname(os.path.abspath(path)) == managed:
+            return True
+    return False
+
+
+def check_all_binaries_update(*, only_installed: bool = False) -> dict:
+    """Refresh every managed third-party binary published in AstraeLabs/Binary (`only_installed`: never install a missing one)"""
     from VibraVid.setup.checker import _should_download
 
     results = {}
     for tool, exec_names in _GENERIC_UPDATABLE_TOOLS.items():
         if not _should_download(tool):
+            continue
+        if only_installed and not _installed_in_managed_dir(exec_names, tool):
             continue
         try:
             results[tool] = check_binary_update(tool, exec_names)
@@ -280,25 +508,42 @@ def check_all_binaries_update() -> dict:
     return results
 
 
-def update():
-    """Check for updates on GitHub and display relevant information."""
-    if auto_update_check:
+def maybe_auto_update_binaries() -> dict | None:
+    """Refresh the managed binaries at most every `_BINARY_CHECK_INTERVAL`; the stamp is only written once a check reached AstraeLabs/Binary and every newer version it found was installed."""
+    if not config_manager.config.get_bool("DEFAULT", "auto_update_binaries", default=True):
+        return None
+
+    stamp_path = Path(config_manager.base_path) / ".cache" / "vibravid_binary_check.json"
+    try:
+        if time.time() - json.loads(stamp_path.read_text(encoding="utf-8")).get("checked_at", 0) < _BINARY_CHECK_INTERVAL:
+            return None
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+    try:
+        results = check_all_binaries_update(only_installed=True)
+    except Exception as exc:
+        logger.debug("Automatic binary update failed: %s", exc)
+        return None
+
+    for tool, result in results.items():
+        if result.get("updated"):
+            console.print(f"[#06A77D]{tool}: {result.get('message')}")
+
+    reached = [result for result in results.values() if result.get("latest")]
+    failed_update = any(not result.get("updated") and result.get("local") != result.get("latest") for result in reached)
+    if reached and not failed_update:
         try:
-            response_releases = fetch_github_releases()
-        except Exception as e:
-            logger.warning(f"Error accessing GitHub API: {e}")
-            console.print("[#E63946]Failed to fetch latest version")
-            return
+            stamp_path.parent.mkdir(parents=True, exist_ok=True)
+            stamp_path.write_text(json.dumps({"checked_at": time.time()}), encoding="utf-8")
+        except OSError as exc:
+            logger.debug("Binary check stamp could not be saved: %s", exc)
+    return results
 
-        # Get latest version tag
-        if response_releases:
-            last_version = response_releases[0].get("tag_name", "Unknown")
-        else:
-            last_version = "Unknown"
 
-    else:
-        last_version = "Unknown"
-
+@functools.cache
+def status_info() -> tuple[tuple[str, str], ...]:
+    """Country, platform, version and execution type as ``(label, Rich-marked value)``, read once: the banner redraws them on every page and none of it changes during the run."""
     # Get the current version (installed version)
     try:
         current_version = importlib.metadata.version(__title__)
@@ -310,23 +555,25 @@ def update():
     try:
         CACHE_FILE = os.path.join(config_manager.base_path, ".cache", "ip.json")
         if os.path.exists(CACHE_FILE):
-            data_json = json.load(open(CACHE_FILE))
-            country_code = data_json.get("country_code")
+            with open(CACHE_FILE) as f:
+                country_code = json.load(f).get("country_code")
     except Exception:
         pass
 
-    logger.info(f"Execution mode: {get_execution_mode()}, System: {binary_paths._detect_system()}, Version: {current_version}, Latest: {last_version}, Country: {country_code}")
-    console.print(f"      [green]{get_execution_mode()} [dim]·[/] [red]{current_version} [dim]·[/] [cyan]{binary_paths.system} {binary_paths.arch} [dim]·[/] [purple]{country_code if country_code else 'None'} [dim]·[/] [link=https://discord.com/invite/8vV68UGRc7][#5865F2]Discord[/link] [dim]·[/] [link=https://www.paypal.com/donate/?hosted_button_id=UXTWMT8P6HE2C][#ea4aaa]Donate[/link]")
+    mode = get_execution_mode()
+    logger.info(f"Execution mode: {mode}, System: {binary_paths._detect_system()}, Version: {current_version}, Country: {country_code}")
+    return (
+        ("Geo", f"[purple]{country_code if country_code else 'None'}"),
+        ("Sys", f"[cyan]{binary_paths.system} {binary_paths.arch}"),
+        ("Ver", f"[red]{current_version}"),
+        ("Typ", f"[green]{mode.replace('_', ' ').capitalize()}"),
+    )
 
-    if str(current_version).lower().replace("v.", "").replace("v", "") != str(last_version).lower().replace(
-        "v.", ""
-    ).replace("v", ""):
-        if last_version == "Unknown" or last_version == "Beta Build":
-            return
 
-        tag_url = last_version if last_version.startswith("v") else f"v{last_version}"
-        mode = get_execution_mode()
-        if mode == "installer":
-            console.print(f"\n[red]   New [#00BCD4]version available: [#FFD60A][link=https://github.com/AstraeLabs/VibraVid/releases/tag/{tag_url}]{last_version}[/link] [dim]·[/] [#00BCD4]Run with [#FFD60A]-UP [#00BCD4]to auto-update\n")
-        elif mode == "source_code":
-            console.print(f"\n[red]   New [#00BCD4]version available: [#FFD60A][link=https://github.com/AstraeLabs/VibraVid/releases/tag/{tag_url}]{last_version}[/link] [dim]·[/] [#00BCD4]Run [#FFD60A]git pull [#00BCD4]to update\n")
+def update():
+    """Print the community links centred right under the banner art; with the banner switched off (DEFAULT.show_message) they go after the status items on one line."""
+    links = "[link=https://discord.com/invite/8vV68UGRc7][#5865F2]Discord[/link] [dim]·[/] [link=https://www.paypal.com/donate/?hosted_button_id=UXTWMT8P6HE2C][#ea4aaa]Donate[/link]"
+    if SHOW:
+        console.print(f"{' ' * links_column(status_info(), console.width, _cells(links))}{links}")
+    else:
+        console.print(f"           {' [dim]·[/] '.join((*format_status(status_info()), links))}")

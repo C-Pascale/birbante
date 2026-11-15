@@ -11,7 +11,7 @@
 
 	<div class="cn-page-hd">
 		<h1 class="cn-blast">Settings</h1>
-		<p>Providers, connected services, ARR and settings. Everything behind the scenes.</p>
+		<p>Providers, ARR and settings. Everything behind the scenes.</p>
 	</div>
 
 	<div class="cn-slab">
@@ -32,8 +32,8 @@
 
 	<div class="cn-switch" id="cn-tabs">
 		<button type="button" data-tab="view"   aria-selected="true">Overview</button>
-		<button type="button" data-tab="config" aria-selected="false">config.json</button>
-		<button type="button" data-tab="login"  aria-selected="false">login.json</button>
+		<button type="button" data-tab="config" aria-selected="false">config.toml</button>
+		<button type="button" data-tab="login"  aria-selected="false">login.toml</button>
 		<button type="button" data-tab="arr"    aria-selected="false">ARR</button>
 		<button type="button" data-tab="plug"   aria-selected="false">Extensions</button>
 	</div>
@@ -57,29 +57,14 @@
 				</div>
 			</div>
 
+			{% if disabled_sites %}
 			<div class="cn-box">
-				<h3>Connected services</h3>
-				<div class="cn-lines" style="gap:2px">
-					{% for s in services %}
-						<div class="cn-ln" style="background:var(--cn-surf-2);padding:11px 15px">
-							<span class="cn-grow">
-								<span class="cn-t" style="font-size:14px">{{ s.name }}</span>
-								<span class="cn-s">{{ s.detail }}</span>
-							</span>
-							<span class="cn-st {% if s.on %}is-done{% else %}is-wait{% endif %}">
-								{% if s.on %}Configured{% else %}Not configured{% endif %}
-							</span>
-						</div>
-					{% endfor %}
-				</div>
-
-				{% if disabled_sites %}
-					<h3 style="margin-top:24px">Disabled via .env</h3>
-					<p style="margin:0;color:var(--cn-mute);font-size:13px;line-height:1.8">
-						{% for d in disabled_sites %}<code>{{ d }}</code>{% if not forloop.last %} · {% endif %}{% endfor %}
-					</p>
-				{% endif %}
+				<h3>Hidden services</h3>
+				<p style="margin:0;color:var(--cn-mute);font-size:13px;line-height:1.8">
+					{% for d in disabled_sites %}<code>{{ d }}</code>{% if not forloop.last %} · {% endif %}{% endfor %}
+				</p>
 			</div>
+			{% endif %}
 
 			<div class="cn-box">
 				<h3>ARR <span class="cn-sp"></span>
@@ -126,34 +111,34 @@
 		</div>
 	</section>
 
-	{# ── config.json ─────────────────────────────────────────────────────── #}
+	{# ── config.toml ─────────────────────────────────────────────────────── #}
 	<section class="cn-panel" data-panel="config" hidden>
 		<p class="cn-msg">
-			The raw file. Saved only if it's valid JSON, and the previous copy
-			stays in <code>config.json.backup</code>.
+			The raw file, comments included. Saved only if it's valid TOML, and the previous copy
+			stays in <code>config.toml.backup</code>.
 		</p>
 		<textarea class="cn-area" id="cn-config" spellcheck="false"
-		          aria-label="config.json content"></textarea>
+		          aria-label="config.toml content"></textarea>
 		<div class="cn-row" style="margin-top:15px">
 			<p class="cn-sub" id="cn-config-msg" style="flex:1"></p>
 			<button class="cn-cta is-ghost" type="button" data-reset="config">Discard changes</button>
 			<button class="cn-cta is-ghost" type="button" data-reload="config">Reload config</button>
-			<button class="cn-cta" type="button" data-save="config">Save config.json</button>
+			<button class="cn-cta" type="button" data-save="config">Save config.toml</button>
 		</div>
 	</section>
 
-	{# ── login.json ──────────────────────────────────────────────────────── #}
+	{# ── login.toml ──────────────────────────────────────────────────────── #}
 	<section class="cn-panel" data-panel="login" hidden>
 		<p class="cn-msg">
-			Provider credentials. The raw file, saved only if it's valid JSON.
+			Provider credentials. The raw file, saved only if it's valid TOML.
 		</p>
 		<textarea class="cn-area" id="cn-login" spellcheck="false"
-		          aria-label="login.json content"></textarea>
+		          aria-label="login.toml content"></textarea>
 		<div class="cn-row" style="margin-top:15px">
 			<p class="cn-sub" id="cn-login-msg" style="flex:1"></p>
 			<button class="cn-cta is-ghost" type="button" data-reset="login">Discard changes</button>
 			<button class="cn-cta is-ghost" type="button" data-reload="login">Reload login</button>
-			<button class="cn-cta" type="button" data-save="login">Save login.json</button>
+			<button class="cn-cta" type="button" data-save="login">Save login.toml</button>
 		</div>
 	</section>
 
@@ -255,8 +240,8 @@
 		</div>
 
 		<div class="cn-warnbox">
-			ARR values end up in <b>config.json</b>: if you have unsaved changes
-			in the config.json tab, save them first or they'll be lost.
+			ARR values end up in <b>config.toml</b>: if you have unsaved changes
+			in the config.toml tab, save them first or they'll be lost.
 		</div>
 	</section>
 
@@ -265,6 +250,12 @@
 		<div class="cn-duo">
 			<div class="cn-box">
 				<h3>Add a provider</h3>
+				{% if not service_upload_allowed %}
+				<p class="cn-sub" role="note" style="margin-bottom:15px;color:var(--cn-gold)">
+					Disabled: installing provider code runs arbitrary code on the server. Set <code>VIBRAVID_ALLOW_SERVICE_UPLOAD=1</code> to enable it
+					(this also unlocks editing <code>[HOOKS]</code> and <code>imp_service</code> from this page).
+				</p>
+				{% endif %}
 				<p class="cn-sub" style="margin-bottom:15px">
 					A ZIP containing the service folder
 					(<code>Spotify/__init__.py</code>, <code>downloader.py</code>, <code>scrapper.py</code>).
@@ -283,6 +274,21 @@
 				</div>
 
 				<div id="cn-zip-out" hidden></div>
+
+				<h3 style="margin-top:24px">Uploaded providers</h3>
+				<p class="cn-sub" style="margin-bottom:10px">
+					Providers added from a ZIP can be removed here. The ones shipped with the app can't.
+				</p>
+				<div class="cn-lines" id="cn-uploaded" style="gap:2px">
+					{% for name in uploaded_services %}
+						<div class="cn-ln" data-uploaded-row="{{ name }}" style="background:var(--cn-surf-2);padding:11px 15px">
+							<span class="cn-grow"><span class="cn-t" style="font-size:14px">{{ name }}</span></span>
+							<button class="cn-cta" type="button" data-remove="{{ name }}">Remove</button>
+						</div>
+					{% endfor %}
+				</div>
+				<p class="cn-sub" id="cn-uploaded-empty" {% if uploaded_services %}hidden{% endif %}>None uploaded yet.</p>
+				<p class="cn-sub" id="cn-remove-msg"></p>
 			</div>
 
 			<div class="cn-box">
@@ -297,6 +303,18 @@
 					<button class="cn-cta" type="button" id="cn-binaries">Update binaries</button>
 				</div>
 			</div>
+
+			<div class="cn-box">
+				<h3>External services</h3>
+				<p class="cn-sub" style="margin-bottom:15px">
+					Git repositories listed in <code>imp_service</code> are checked at every start and a newer
+					commit is downloaded in the background. Refresh here to apply it now, without a restart.
+				</p>
+				<div class="cn-row">
+					<p class="cn-sub" id="cn-import-msg" style="flex:1"></p>
+					<button class="cn-cta" type="button" id="cn-import">Refresh external import</button>
+				</div>
+			</div>
 		</div>
 	</section>
 
@@ -307,10 +325,11 @@
 {% block scripts %}
 {% comment %}
 	I due file entrano in pagina come JSON in un <script type="application/json">,
-	non interpolati in una stringa JS: `config.json` è testo scritto dall'utente,
+	non interpolati in una stringa JS: `config.toml` è testo scritto dall'utente,
 	e dentro un template literal una sequenza `${...}` verrebbe eseguita.
 {% endcomment %}
 {{ config_content|json_script:"cn-src-config" }}
+{{ config_arr|json_script:"cn-src-arr" }}
 {{ login_content|json_script:"cn-src-login" }}
 {{ site_extra_args|json_script:"cn-src-extra-args" }}
 
@@ -323,7 +342,9 @@
 	var URL_ARR      = "{% url 'arr_status' %}";
 	var URL_ARR_SYNC = "{% url 'arr_trigger_sync' %}";
 	var URL_UPLOAD   = "{% url 'upload_service_zip' %}";
+	var URL_REMOVE   = "{% url 'remove_service' %}";
 	var URL_BINARIES = "{% url 'trigger_binaries_update' %}";
+	var URL_IMPORT = "{% url 'refresh_external_import' %}";
 	var URL_CLI_OPTIONS = "{% url 'site_cli_options_schema' %}";
 	var CSRF         = "{{ csrf_token }}";
 
@@ -378,17 +399,13 @@
 			var msg = fileMsg(which);
 
 			if (!content) { say(msg, "The file is empty.", "bad"); return; }
-			// Il controllo lo rifà anche il server: qui serve solo a non
-			// mandargli una richiesta che sappiamo già che rifiuterà.
-			try { JSON.parse(content); }
-			catch (err) { say(msg, "Invalid JSON: " + err.message, "bad"); return; }
-
+			// Il TOML lo valida il server (non c'è un parser TOML in pagina).
 			say(msg, "Saving…");
 			post(URL_SAVE, JSON.stringify({ file_type: which, content: content }), true)
 				.then(function (data) {
 					if (!data.success) { say(msg, data.error || "Not saved.", "bad"); return; }
-					original[which] = content;
-					if (which === "config") rememberArr(content);
+					original[which] = data.content || content;
+					if (which === "config") rememberArr(data.parsed && data.parsed.ARR);
 					say(msg, data.message || "Saved.", "good");
 				})
 				.catch(function (err) { say(msg, "Save failed: " + err.message, "bad"); });
@@ -470,16 +487,11 @@
 		return out;
 	}
 
-	function rememberArr(text) {
-		try {
-			var parsed = JSON.parse(text);
-			arrOriginal = JSON.parse(JSON.stringify(parsed.ARR || {}));
-			fillArr(arrOriginal);
-		} catch (err) {
-			say(arrMsg, "config.json is not readable: fix it in its tab.", "bad");
-		}
+	function rememberArr(arr) {
+		arrOriginal = JSON.parse(JSON.stringify(arr || {}));
+		fillArr(arrOriginal);
 	}
-	rememberArr(original.config);
+	rememberArr(source("cn-src-arr"));
 
 	el("cn-arr-reset").addEventListener("click", function () {
 		fillArr(arrOriginal);
@@ -487,20 +499,16 @@
 	});
 
 	el("cn-arr-save").addEventListener("click", function () {
-		var full;
-		try { full = JSON.parse(editor.config.value); }
-		catch (err) { say(arrMsg, "config.json is invalid: fix it first.", "bad"); return; }
-
-		full.ARR = merge(full.ARR, readArr());
-		var content = JSON.stringify(full, null, 4);
+		// Il server fonde ARR dentro config.toml senza toccare commenti e resto del file.
+		var arr = merge(arrOriginal, readArr());
 
 		say(arrMsg, "Saving…");
-		post(URL_SAVE, JSON.stringify({ file_type: "config", content: content }), true)
+		post(URL_SAVE, JSON.stringify({ file_type: "config", patch: { ARR: arr } }), true)
 			.then(function (data) {
 				if (!data.success) { say(arrMsg, data.error || "Not saved.", "bad"); return; }
-				editor.config.value = content;
-				original.config = content;
-				arrOriginal = JSON.parse(JSON.stringify(full.ARR));
+				editor.config.value = data.content;
+				original.config = data.content;
+				arrOriginal = JSON.parse(JSON.stringify(data.parsed.ARR || arr));
 				say(arrMsg, "ARR settings saved.", "good");
 			})
 			.catch(function (err) { say(arrMsg, "Save failed: " + err.message, "bad"); });
@@ -547,6 +555,7 @@
 
 	// ── Opzioni CLI personalizzate per provider ──────────────────────────────
 	var extraArgsState = source("cn-src-extra-args") || {};
+	var extraArgsSaved = JSON.parse(JSON.stringify(extraArgsState));  // what login.toml has now
 	var extraArgsMsg = el("cn-extra-args-msg");
 	var extraArgsList = el("cn-extra-args-list");
 	var extraArgsFields = el("cn-extra-args-fields");
@@ -681,30 +690,24 @@
 	renderExtraArgs();
 
 	function saveExtraArgs() {
-		var full;
-		try { full = JSON.parse(editor.login.value); }
-		catch (err) { say(extraArgsMsg, "login.json is invalid: fix it first.", "bad"); return; }
-
-		// Per-site "extra_args" key, alongside each site's other login.json fields.
-		// Drop it from sites no longer in extraArgsState, set/update it for the rest.
-		Object.keys(full).forEach(function (site) {
-			if (isObj(full[site]) && "extra_args" in full[site] && !(site in extraArgsState)) {
-				delete full[site].extra_args;
-			}
-		});
+		// Per-site "args" key, alongside each site's other login.toml fields.
+		// The server sets/updates it for the sites in extraArgsState and empties it (args = "")
+		// for the ones that had it and no longer do (extraArgsSaved), leaving the rest of the file as is.
+		var patch = {};
 		Object.keys(extraArgsState).forEach(function (site) {
-			full[site] = full[site] || {};
-			full[site].extra_args = extraArgsState[site];
+			patch[site] = { args: extraArgsState[site] };
 		});
-
-		var content = JSON.stringify(full, null, 4);
+		Object.keys(extraArgsSaved).forEach(function (site) {
+			if (!(site in extraArgsState)) patch[site] = { args: "" };
+		});
 
 		say(extraArgsMsg, "Saving…");
-		post(URL_SAVE, JSON.stringify({ file_type: "login", content: content }), true)
+		post(URL_SAVE, JSON.stringify({ file_type: "login", patch: patch, delete: [] }), true)
 			.then(function (data) {
 				if (!data.success) { say(extraArgsMsg, data.error || "Not saved.", "bad"); return; }
-				editor.login.value = content;
-				original.login = content;
+				editor.login.value = data.content;
+				original.login = data.content;
+				extraArgsSaved = JSON.parse(JSON.stringify(extraArgsState));
 				say(extraArgsMsg, "Saved.", "good");
 			})
 			.catch(function (err) { say(extraArgsMsg, "Save failed: " + err.message, "bad"); });
@@ -803,6 +806,44 @@
 			.finally(function () { btn.disabled = false; });
 	});
 
+	// ── Rimozione di un provider caricato ───────────────────────────────────
+	el("cn-uploaded").addEventListener("click", function (e) {
+		var btn = e.target.closest("button[data-remove]");
+		if (!btn) return;
+		var msg = el("cn-remove-msg");
+
+		if (!btn.dataset.armed) {
+			btn.dataset.armed = "1";
+			btn.textContent = "Click again to confirm";
+			setTimeout(function () {
+				delete btn.dataset.armed;
+				btn.textContent = "Remove";
+			}, 4000);
+			return;
+		}
+
+		btn.disabled = true;
+		say(msg, "Removing…");
+		post(URL_REMOVE, JSON.stringify({ name: btn.dataset.remove }), true)
+			.then(function (data) {
+				if (!data || !data.success) {
+					btn.disabled = false;
+					say(msg, (data && data.error) || "Removal failed.", "bad");
+					return;
+				}
+				var row = btn.closest("[data-uploaded-row]");
+				if (row) row.remove();
+				if (!el("cn-uploaded").children.length) el("cn-uploaded-empty").hidden = false;
+				var issues = (data.errors || []).length ? " — issue: " + data.errors.join("; ") : "";
+				say(msg, data.message + ". Reload the page to refresh the provider list." + issues,
+					(data.errors || []).length ? "bad" : "good");
+			})
+			.catch(function (err) {
+				btn.disabled = false;
+				say(msg, "Network error: " + err.message, "bad");
+			});
+	});
+
 	// ── Binaries ──────────────────────────────────────────────────────────────
 	el("cn-binaries").addEventListener("click", function () {
 		var btn = this, msg = el("cn-binaries-msg");
@@ -818,6 +859,32 @@
 					return tool + ": " + data.results[tool].message;
 				});
 				say(msg, lines.join(" | "), "good");
+			})
+			.catch(function (err) { say(msg, "Failed: " + err.message, "bad"); })
+			.finally(function () { btn.disabled = false; });
+	});
+
+	// ── External import (imp_service git sources) ─────────────────────────────
+	el("cn-import").addEventListener("click", function () {
+		var btn = this, msg = el("cn-import-msg");
+		btn.disabled = true;
+		say(msg, "Checking…");
+		post(URL_IMPORT, null, false)
+			.then(function (data) {
+				if (!data || !data.success) {
+					say(msg, (data && data.message) || "Refresh failed.", "bad");
+					return;
+				}
+				if (!data.results.length) {
+					say(msg, "No git repository in imp_service.");
+					return;
+				}
+				var lines = data.results.map(function (r) {
+					if (r.error) { return r.source + ": " + r.error; }
+					return r.source + ": " + (r.updated ? "updated to " : "already up to date, ") + (r.commit || "");
+				});
+				var failed = data.results.some(function (r) { return r.error; });
+				say(msg, lines.join(" | "), failed ? "bad" : "good");
 			})
 			.catch(function (err) { say(msg, "Failed: " + err.message, "bad"); })
 			.finally(function () { btn.disabled = false; });

@@ -4,21 +4,29 @@ import logging
 import os
 import re
 import time
-import unicodedata
 from difflib import SequenceMatcher
 
+from curl_cffi.const import CurlECode
 from rich.console import Console
+from unidecode import unidecode
 
 from VibraVid.utils import config_manager
-from VibraVid.utils.http_client import create_client, get_headers
+from VibraVid.utils.http_client import SharedSession, create_client, get_headers
 
 console = Console()
 logger = logging.getLogger(__name__)
 _warned_legacy_login_key = False
+_SECRET_PARAMS = ("api_key",)
+_RETRYABLE_DNS_ERRORS = {CurlECode.COULDNT_RESOLVE_HOST, CurlECode.COULDNT_RESOLVE_PROXY}
+
+
+def _redact_params(params: dict) -> dict:
+    """Copy of the request params that is safe to log: secret values are masked."""
+    return {k: ("***" if k in _SECRET_PARAMS else v) for k, v in (params or {}).items()}
 
 
 def _configured_api_key() -> str | None:
-    """Return the TMDB key: TMDB_API_KEY env var takes priority; falls back to the legacy Conf/login.json Provider.tmdb key (deprecated)."""
+    """Return the TMDB key: TMDB_API_KEY env var takes priority; falls back to the legacy Conf/login Provider.tmdb key (deprecated)."""
     global _warned_legacy_login_key
 
     env_key = str(os.environ.get("TMDB_API_KEY") or "").strip()
@@ -29,7 +37,7 @@ def _configured_api_key() -> str | None:
     if legacy_key:
         if not _warned_legacy_login_key:
             logger.warning(
-                "TMDB key read from Conf/login.json (Provider.tmdb) — deprecated, "
+                "TMDB key read from Conf/login (Provider.tmdb) — deprecated, "
                 "set the TMDB_API_KEY environment variable instead. Legacy support "
                 "will be removed in a future release."
             )
@@ -48,6 +56,7 @@ class TMDBClient:
         self.base_url = "https://api.themoviedb.org/3"
         self._cache: dict = {}
         self._warned_no_api_key = False
+        self._session = SharedSession(lambda: create_client(headers=get_headers()))
 
     @property
     def api_key(self) -> str | None:
@@ -77,28 +86,34 @@ class TMDBClient:
         url = f"{self.base_url}/{endpoint}"
 
         for attempt in range(retries + 1):
+            client = self._session.get()
             try:
-                with create_client(headers=get_headers()) as client:
-                    logger.debug(f"Make req: {url} with params: {params}")
-                    response = client.get(url, params=params)
+                logger.debug(f"Make req: {url} with params: {_redact_params(params)}")
+                response = client.get(url, params=params)
                 response.raise_for_status()
                 data = response.json()
                 self._cache[cache_key] = data
                 return data
 
             except Exception as e:
-                if attempt < retries:
-                    if hasattr(e, "response") and e.response:
-                        status_code = e.response.status_code
-                        if status_code in [429, 500, 502, 503, 504]:
-                            wait_time = 2**attempt
-                            console.log(
-                                f"[yellow]TMDB API error {status_code}, retrying in {wait_time}s... ({attempt + 1}/{retries})[/yellow]"
-                            )
-                            time.sleep(wait_time)
-                            continue
+                if getattr(getattr(e, "response", None), "status_code", None) is None:
+                    self._session.drop(client)  # transport error: do not reuse a possibly broken connection
+                status_code = getattr(getattr(e, "response", None), "status_code", None)
+                if status_code == 404:
+                    logger.debug(f"TMDB has no {endpoint}")  # e.g. an episode the show does not list yet: not an error
+                    return {}
 
-                console.log(f"[red]Error making request to {endpoint}: {e}[/red]")
+                dns_error = getattr(e, "code", None) in _RETRYABLE_DNS_ERRORS
+                if attempt < retries and (dns_error or status_code in {429, 500, 502, 503, 504}):
+                    wait_time = 2**attempt
+                    reason = "DNS lookup failed" if dns_error else f"API error {status_code}"
+                    console.log(
+                        f"[yellow]TMDB {reason}, retrying in {wait_time}s... ({attempt + 1}/{retries})[/yellow]"
+                    )
+                    time.sleep(wait_time)
+                    continue
+
+                console.log(f"[red]Error making request to {endpoint}: {str(e).replace(self.api_key, '***')}[/red]")
                 return {}
 
         return {}
@@ -108,7 +123,7 @@ class TMDBClient:
         if not text:
             return ""
 
-        text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+        text = unidecode(str(text))
         text = re.sub(r"[^\w\s-]", "", text).strip().lower()
         text = re.sub(r"[-\s]+", "-", text)
         return text
@@ -300,6 +315,12 @@ class TMDBClient:
             logger.info(f"No TV result matched slug '{slug}' and year '{year}'")
 
         return None
+
+    def get_first_air_year(self, tmdb_id: int) -> int | None:
+        """Return the first-air year of a TV show from its TMDB id."""
+        details = self._make_request(f"tv/{tmdb_id}", {"language": "en-US"})
+        first_air_date = str(details.get("first_air_date") or "")
+        return int(first_air_date[:4]) if first_air_date[:4].isdigit() else None
 
     def get_year_by_slug_and_type(self, slug: str, media_type: str, language_preference: str = "it"):
         """Returns the year from the first search result that matches the slug."""

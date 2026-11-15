@@ -1,6 +1,6 @@
 # 17.01.25
 
-from .cc_extract import extract_embedded_cc
+from .cc_extract import cc_data_field, extract_embedded_cc
 from .convert import convert_subtitle, extract_vtt_from_wvtt_mp4
 from .detect import (
     detect_subtitle_format,
@@ -12,6 +12,7 @@ from .disposition import (
     SubtitleDispositionInfo,
     build_subtitle_disposition_args,
     disposition_lang_matches,
+    find_default_subtitle,
     get_configured_disposition_language,
 )
 from .sanitize import get_subtitle_duration, sanitize_srt_file, sanitize_vtt_file, trim_subtitle_to_duration
@@ -30,9 +31,11 @@ __all__ = [
     "extract_font_name_from_style",
     "convert_subtitle",
     "extract_vtt_from_wvtt_mp4",
+    "cc_data_field",
     "extract_embedded_cc",
     "SubtitleDispositionInfo",
     "build_subtitle_disposition_args",
     "disposition_lang_matches",
+    "find_default_subtitle",
     "get_configured_disposition_language",
 ]

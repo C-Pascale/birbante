@@ -5,7 +5,6 @@ import inspect
 import json
 import logging
 import os
-import shutil
 import threading
 import time
 import uuid
@@ -16,13 +15,23 @@ from django.contrib import messages
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import redirect
 from django.utils import timezone
+from searchapp.api import get_api, get_available_sites, get_site_categories
+from searchapp.api.base import Entries
 
-from GUI.searchapp.api import get_api, get_available_sites, get_site_categories
-from GUI.searchapp.api.base import Entries
-from VibraVid.cli.run import equivalent_command_builder
+from VibraVid.cli.command.equivalent_command import equivalent_command_builder
+from VibraVid.core.ui.manual_tracks import manual_track_broker
 from VibraVid.core.ui.tracker import context_tracker, download_tracker
+from VibraVid.core.utils.audio_selection import (
+    audio_filter_for_selection,
+    audio_language_context,
+    filter_series_audio,
+    normalize_audio_language,
+)
 from VibraVid.services._base.site_extra_args import (
     get_site_extra_args_schema as get_site_extra_args_schema,
+)
+from VibraVid.services._base.site_extra_args import (
+    get_site_login_status as get_site_login_status,
 )
 from VibraVid.services._base.site_extra_args import (
     parse_site_extra_args as parse_site_extra_args,
@@ -149,6 +158,8 @@ def _media_item_to_display_dict(item: Entries, source_alias: str) -> dict[str, A
         'slug': item.slug,
         'tmdb_id': item.tmdb_id,
         'availability': item.desc,
+        'catalog_language': ", ".join(item.catalog_languages or ([item.provider_language] if item.provider_language else [])),
+        'catalog_languages': ",".join(item.catalog_languages or ([item.provider_language] if item.provider_language else [])),
     }
 
     # Ensure payload reflects the GUI behaviour (so start_download treats songs like single-item downloads)
@@ -192,7 +203,8 @@ def _run_global_search(query: str, sites: list[str]):
 
     def _one(site: str):
         api = get_api(site)
-        return [_media_item_to_display_dict(item, site) for item in api.search(query)]
+        items = [_media_item_to_display_dict(item, site) for item in api.search(query)]
+        return items, getattr(api, "search_warnings", [])
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(len(sites), 8))
     future_map = {executor.submit(_one, s): s for s in sites}
@@ -200,7 +212,10 @@ def _run_global_search(query: str, sites: list[str]):
         for fut in concurrent.futures.as_completed(future_map, timeout=_GLOBAL_SEARCH_TIMEOUT):
             site = future_map[fut]
             try:
-                results.extend(fut.result())
+                items, warnings = fut.result()
+                results.extend(items)
+                if warnings:
+                    failed.append(f"{site}: {'; '.join(warnings)}")
             except Exception as e:
                 logger.warning(f"[global_search] '{site}' failed: {e}")
                 failed.append(site)
@@ -230,10 +245,20 @@ def _run_download_in_thread(
     media_type: str = "Film", output_path: str = None, audio_format: str = None,
     poster: str = None, _submit: bool = True, _metadata: list | None = None,
     _batch_id: str | None = None, quality: str | None = None,
+    manual_tracks: bool = False, audio_language: str | None = None,
+    strict_audio: bool = False,
 ) -> concurrent.futures.Future | Callable[[], bool]:
     """Register a job, then submit it or return its worker for a sequential batch."""
     from VibraVid.core.utils.quality import normalize_quality
     quality = normalize_quality(quality) or None
+    audio_language = audio_language or item_payload.get("_audio_language")
+
+    if strict_audio and not audio_language and get_api(site).supports_audio_selection:
+        audio_language = "auto"
+    
+    audio_language = normalize_audio_language(audio_language)
+    audio_filter = audio_filter_for_selection(audio_language)
+    
     if quality and not get_api(site).supports_quality_discovery:
         logger.warning("%s cannot honor a chosen quality; ignoring %s", site, quality)
         quality = None
@@ -255,21 +280,29 @@ def _run_download_in_thread(
             if metadata is None:
                 api = get_api(site)
                 media_item = Entries(**{k: v for k, v in item_payload.items() if k in Entries.__dataclass_fields__})
-                metadata = api.get_series_metadata(media_item) or []
+                with audio_language_context(audio_language):
+                    metadata = api.get_series_metadata(media_item) or []
+            
+            metadata = filter_series_audio(metadata, audio_language)
+            position = int(season)
             selected = next((s for s in metadata if str(s.number) == str(season)), None)
-            count = selected.episode_count if selected else 0
-            if count:
+            if selected is None and not audio_language and 1 <= position <= len(metadata):
+                selected = metadata[position - 1]
+            available = {int(ep.number) for ep in selected.episodes} if selected else set()
+            if available:
                 planned = set()
                 for part in str(episodes).split(","):
                     part = part.strip()
                     if part == "*":
-                        planned.update(range(1, count + 1))
+                        planned.update(available)
                     elif "-" in part:
                         first, last = part.split("-", 1)
-                        planned.update(range(int(first), int(last) + 1 if last.isdigit() else count + 1))
+                        planned.update(range(int(first), int(last) + 1 if last.isdigit() else max(available) + 1))
                     else:
                         planned.add(int(part))
-                planned_episodes = sorted(n for n in planned if 1 <= n <= count)
+                planned_episodes = sorted(planned & available)
+                if audio_language and planned_episodes:
+                    episodes = ",".join(map(str, planned_episodes))
         except Exception:
             logger.warning("Could not expand queued episodes for %s", title, exc_info=True)
     stop_scope = "download"
@@ -287,6 +320,20 @@ def _run_download_in_thread(
             download_tracker.clear_stop_request(download_id)
             return False
         _acquire_download_slot()
+        slot_held = True
+
+        def _release_slot_for_manual_choice():
+            nonlocal slot_held
+            if slot_held:
+                _release_download_slot()
+                slot_held = False
+
+        def _acquire_slot_after_manual_choice():
+            nonlocal slot_held
+            if not slot_held:
+                _acquire_download_slot()
+                slot_held = True
+
         try:
             if _is_scheduled_cancelled(download_id):
                 logger.info("[_task] Download cancelled before start")
@@ -294,12 +341,19 @@ def _run_download_in_thread(
                 return False
 
             # Set context for downloaders in this thread
-            context_tracker.video_quality = quality
+            context_tracker.audio_filter = audio_filter
+            context_tracker.video_quality = None if manual_tracks else quality
+            context_tracker.manual_tracks = bool(manual_tracks)
+            context_tracker.defer_manual_tracks = False
+            context_tracker.manual_track_on_wait = _release_slot_for_manual_choice if manual_tracks else None
+            context_tracker.manual_track_on_confirm = _acquire_slot_after_manual_choice if manual_tracks else None
             context_tracker.download_id = download_id
             context_tracker.site_name = site
             context_tracker.media_type = media_type
             context_tracker.fallback_poster_url = poster
             context_tracker.series_tmdb_id = _known_series_tmdb_id(item_payload.get("tmdb_id"))
+            context_tracker.metadata_provider = None
+            context_tracker.metadata_id = None
             context_tracker.is_gui = True
             context_tracker.is_cancelled_callback = _is_scheduled_cancelled
             context_tracker.season = int(season) if str(season or "").isdigit() else 0
@@ -311,6 +365,7 @@ def _run_download_in_thread(
             # Create Entries from payload
             entries_fields = {k: v for k, v in item_payload.items() if k in Entries.__dataclass_fields__}
             media_item = Entries(**entries_fields)
+            context_tracker.metadata_title = media_item
 
             # audio_format override for providers that support it (e.g. Spotify)
             if audio_format:
@@ -368,6 +423,13 @@ def _run_download_in_thread(
             _remove_scheduled_download(download_id)
             download_tracker.clear_stop_request(download_id)
             context_tracker.video_quality = None
+            context_tracker.audio_filter = None
+            context_tracker.manual_tracks = False
+            context_tracker.defer_manual_tracks = False
+            context_tracker.manual_track_on_wait = None
+            context_tracker.manual_track_on_confirm = None
+            manual_track_broker.forget(download_id)
+            context_tracker.is_gui = False
             context_tracker.download_id = None
             context_tracker.poster_url = None
             context_tracker.output_path = None
@@ -377,7 +439,8 @@ def _run_download_in_thread(
             context_tracker.series_tmdb_id = None
             context_tracker.is_cancelled_callback = None
             context_tracker.site_options = None
-            _release_download_slot()
+            if slot_held:
+                _release_download_slot()
 
     return _submit_download_task(_task) if _submit else _task
 
@@ -389,11 +452,16 @@ def _handle_series_download(request: HttpRequest) -> HttpResponse:
     download_type = request.POST.get("download_type")
     season_number = request.POST.get("season_number")
     selected_episodes = request.POST.get("selected_episodes", "")
+    manual_tracks = request.POST.get("manual_tracks") == "on"
+    track_options = {"manual_tracks": True} if manual_tracks else {}
     from VibraVid.core.utils.quality import normalize_quality
     try:
         quality = normalize_quality(request.POST.get("quality")) or None
+        audio_language = normalize_audio_language(request.POST.get("audio_language"))
+        if audio_language:
+            track_options["audio_language"] = audio_language
     except ValueError:
-        messages.error(request, "Invalid quality selection.")
+        messages.error(request, "Invalid quality or audio language selection.")
         return redirect("search_home")
 
     if not all([source_alias, item_payload_raw]):
@@ -402,6 +470,9 @@ def _handle_series_download(request: HttpRequest) -> HttpResponse:
 
     try:
         item_payload = json.loads(item_payload_raw)
+        audio_language = normalize_audio_language(request.POST.get("audio_language") or item_payload.get("_audio_language"))
+        if audio_language:
+            track_options["audio_language"] = audio_language
     except (ValueError, TypeError):
         messages.error(request, "Error parsing the data.")
         return redirect("search_home")
@@ -413,7 +484,8 @@ def _handle_series_download(request: HttpRequest) -> HttpResponse:
             try:
                 api = get_api(source_alias)
                 media_item = Entries(**{k: v for k, v in item_payload.items() if k in Entries.__dataclass_fields__})
-                metadata = api.get_series_metadata(media_item) or []
+                with audio_language_context(audio_language):
+                    metadata = filter_series_audio(api.get_series_metadata(media_item) or [], audio_language)
                 seasons = [str(s.number) for s in metadata]
             except Exception:
                 logger.exception("Could not plan full series download")
@@ -429,15 +501,22 @@ def _handle_series_download(request: HttpRequest) -> HttpResponse:
             try:
                 api = get_api(source_alias)
                 media_item = Entries(**{k: v for k, v in item_payload.items() if k in Entries.__dataclass_fields__})
-                metadata = api.get_series_metadata(media_item) or []
+                with audio_language_context(audio_language):
+                    metadata = filter_series_audio(api.get_series_metadata(media_item) or [], audio_language)
             except Exception:
                 logger.warning("Could not expand selected seasons", exc_info=True)
                 metadata = []
+        if audio_language:
+            eligible_seasons = {str(s.number) for s in metadata}
+            seasons = [s for s in seasons if s in eligible_seasons]
+            if not seasons:
+                messages.warning(request, "No episodes are available in the selected audio language.")
+                return redirect("search_home")
         # Register every season before submitting the sequential worker so jobs
         # waiting for executor capacity are already visible and cancellable.
         batch_id = uuid.uuid4().hex if len(seasons) > 1 else None
         tasks = [_run_download_in_thread(source_alias, item_payload, season=s,
-                                        episodes="*", media_type=media_type, _submit=False, _metadata=metadata, _batch_id=batch_id, quality=quality)
+                                        episodes="*", media_type=media_type, _submit=False, _metadata=metadata, _batch_id=batch_id, quality=quality, **track_options)
                  for s in seasons]
 
         def _download_seasons():
@@ -455,7 +534,7 @@ def _handle_series_download(request: HttpRequest) -> HttpResponse:
             messages.error(request, "Missing season number.")
             return redirect("search_home")
         _run_download_in_thread(source_alias, item_payload, season=season_number,
-                                episodes="*", media_type=media_type, quality=quality)
+                                episodes="*", media_type=media_type, quality=quality, **track_options)
         return redirect("download_dashboard")
 
     else:
@@ -479,7 +558,7 @@ def _handle_series_download(request: HttpRequest) -> HttpResponse:
             item_payload=item_payload,
             season=season_number,
             episodes=episode_param,
-            media_type=media_type, quality=quality,
+            media_type=media_type, quality=quality, **track_options,
         )
         logger.debug("Download thread started for S%s E%s", season_number, episode_param)
 
@@ -560,42 +639,6 @@ def _conf_dir() -> str:
     return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), "Conf")
 
 
-def _read_json(path: str) -> dict:
-    """Read JSON file at `path`. Returns {} if the file is missing or empty, or if it contains invalid JSON."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f) or {}
-    except (ValueError, TypeError):
-        return {}
-
-
-def _read_json_strict(path: str) -> dict:
-    """Read JSON file at `path`. Returns {} if the file is missing, but raises if the file contains invalid JSON."""
-    if not os.path.exists(path):
-        return {}
-    with open(path, encoding="utf-8") as f:
-        return json.load(f) or {}
-
-
-def _write_json_backup(path: str, data: dict) -> None:
-    """Write JSON file at `path`, making a backup of the previous version if it exists."""
-    if os.path.exists(path):
-        try:
-            shutil.copy2(path, path + ".backup")
-        except OSError as e:
-            logger.exception("[settings] backup failed: %s", e)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(json.dumps(data, indent=4, ensure_ascii=False))
-
-
-def _mask_secret(val: str) -> str:
-    """Mask a secret string for display in logs/UI. Shows only the last 4 characters, or "••••" if shorter."""
-    val = str(val or "")
-    if not val:
-        return ""
-    return ("…" + val[-4:]) if len(val) > 4 else "••••"
-
-
 _update_check_cache: dict = {}
 _UPDATE_CHECK_TTL = 3600
-__all__ = ['_recent_webhooks', '_recent_webhooks_lock', '_WEBHOOK_DEDUP_WINDOW', '_GLOBAL_SEARCH_TIMEOUT', '_is_recent_webhook', '_mark_native_webhook_seen', '_MEDIA_KINDS', '_DIRECT_KINDS', '_FILTER_GROUPS', '_is_anime_source', '_media_item_to_display_dict', '_accepts_audio_format', '_to_bool', '_resolve_global_sites', '_run_global_search', '_log_gui_equivalent_command', '_run_download_in_thread', '_handle_series_download', '_tag_anime_entries', '_update_single_item', '_conf_dir', '_read_json', '_read_json_strict', '_write_json_backup', '_mask_secret', '_update_check_cache', '_UPDATE_CHECK_TTL']
+__all__ = ['_recent_webhooks', '_recent_webhooks_lock', '_WEBHOOK_DEDUP_WINDOW', '_GLOBAL_SEARCH_TIMEOUT', '_is_recent_webhook', '_mark_native_webhook_seen', '_MEDIA_KINDS', '_DIRECT_KINDS', '_FILTER_GROUPS', '_is_anime_source', '_media_item_to_display_dict', '_accepts_audio_format', '_to_bool', '_resolve_global_sites', '_run_global_search', '_log_gui_equivalent_command', '_run_download_in_thread', '_handle_series_download', '_tag_anime_entries', '_update_single_item', '_conf_dir', '_update_check_cache', '_UPDATE_CHECK_TTL']

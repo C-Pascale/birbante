@@ -4,22 +4,35 @@ import logging
 import random
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from VibraVid.core.velora.util.formatting import format_size, format_speed, resolve_display_total
+from VibraVid.core.velora.util.formatting import SpeedWindow, format_size, format_speed, resolve_display_total
 from VibraVid.utils import config_manager
 from VibraVid.utils.http_client import create_client
 
 logger = logging.getLogger("curl_cffi_bridge")
-SPEED_WINDOW_SECONDS = 3.0
 
 _thread_local = threading.local()
 _GLOBAL_CONCURRENCY_LIMIT = max(1, config_manager.config.get_int("DOWNLOAD", "thread_count"))
 _global_semaphore = threading.BoundedSemaphore(_GLOBAL_CONCURRENCY_LIMIT)
+
+
+class _RateLimiter:
+    def __init__(self, bytes_per_sec: int):
+        self._bytes_per_sec = float(bytes_per_sec)
+        self._next_free = time.monotonic()
+        self._lock = threading.Lock()
+
+    def throttle(self, nbytes: int) -> None:
+        with self._lock:
+            now = time.monotonic()
+            start = max(self._next_free, now)
+            self._next_free = start + nbytes / self._bytes_per_sec
+        if start > now:
+            time.sleep(start - now)
 
 
 def _get_thread_client(timeout: float, verify: bool, proxy_url: str | None):
@@ -33,7 +46,7 @@ def _get_thread_client(timeout: float, verify: bool, proxy_url: str | None):
     return client
 
 
-def _fetch_one(task: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+def _fetch_one(task: dict[str, Any], plan: dict[str, Any], limiter: _RateLimiter | None = None) -> dict[str, Any]:
     """Fetch a single segment with retry/backoff, mirroring the Velora plan's retry fields."""
     url = task.get("url", "")
     path = task.get("path", "")
@@ -66,6 +79,8 @@ def _fetch_one(task: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
                                 continue
                             f.write(chunk)
                             written += len(chunk)
+                            if limiter:
+                                limiter.throttle(len(chunk))
                 finally:
                     response.close()
 
@@ -116,6 +131,8 @@ def run_download_plan_curl_cffi(
         return []
 
     concurrency = max(1, int(plan.get("concurrency") or 1))
+    max_speed = int(plan.get("max_speed_bytes_per_sec") or 0)
+    limiter = _RateLimiter(max_speed) if max_speed > 0 else None
 
     parent_dirs = {Path(task["path"]).parent for task in tasks if task.get("path")}
     for parent_dir in parent_dirs:
@@ -124,15 +141,14 @@ def run_download_plan_curl_cffi(
     results: list[dict[str, Any]] = []
     done_count = 0
     total_bytes = 0
-    speed_window: deque[tuple[float, int]] = deque()
-    speed_window.append((time.monotonic(), 0))
+    speed_meter = SpeedWindow()
     lock = threading.Lock()
 
     logger.debug(f"Starting curl_cffi download plan for {plan.get('task_key', 'download')} with {total} segments")
 
     executor = ThreadPoolExecutor(max_workers=min(concurrency, total))
     try:
-        futures = {executor.submit(_fetch_one, task, plan): task for task in tasks}
+        futures = {executor.submit(_fetch_one, task, plan, limiter): task for task in tasks}
 
         for future in as_completed(futures):
             if stop_check and stop_check():
@@ -150,12 +166,7 @@ def run_download_plan_curl_cffi(
                 elif event_name == "error":
                     logger.warning(f"curl_cffi segment failed: {event.get('url')} — {event.get('message')}")
 
-                now = time.monotonic()
-                speed_window.append((now, total_bytes))
-                while len(speed_window) > 1 and now - speed_window[0][0] > SPEED_WINDOW_SECONDS:
-                    speed_window.popleft()
-                window_start_at, window_start_bytes = speed_window[0]
-                speed = (total_bytes - window_start_bytes) / max(now - window_start_at, 0.001)
+                speed = speed_meter.update(total_bytes)
 
                 if event_name == "completed":
                     if progress_cb:

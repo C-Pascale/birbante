@@ -7,7 +7,7 @@ from typing import Any
 from rich.console import Console
 from rich.prompt import Prompt
 
-from VibraVid.core.downloader.base import DownloadResult
+from VibraVid.core.downloader.base import DownloadCancelled, DownloadFailed, DownloadResult
 from VibraVid.core.ui.tracker import context_tracker, download_tracker
 from VibraVid.services._base import tmdb_artwork
 from VibraVid.services._base.tv_display_manager import (
@@ -16,7 +16,6 @@ from VibraVid.services._base.tv_display_manager import (
     manage_selection,
     validate_selection,
 )
-from VibraVid.utils.storage_upload.hook import is_cached
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -41,6 +40,11 @@ def _is_user_stop_requested() -> bool:
             pass
 
     return download_tracker.is_stopped(download_id)
+
+
+def _is_cancelled_error(error_msg: str | None) -> bool:
+    """True when a downloader reported a user-initiated abort (exact ``"cancelled"`` error)."""
+    return str(error_msg or "").strip().lower() == "cancelled"
 
 
 def process_season_selection(
@@ -97,6 +101,10 @@ def process_season_selection(
     else:
         # Pre-selected mode (from GUI/CLI) - accept a 1-based index (position in the displayed list) first, then fall back to matching an actual season number.
         def _resolve_season_num(num: int) -> None:
+            if context_tracker.audio_filter:
+                if num in available_numbers:
+                    list_season_select.append(num)
+                return
             if 1 <= num <= len(seasons_list):
                 list_season_select.append(seasons_list[num - 1].number)
             elif num in available_numbers:
@@ -159,6 +167,15 @@ def process_season_selection(
         )
 
 
+def _episode_number(ep_obj: Any, position: int) -> int:
+    """Real episode number of an entry (what the site calls it), or its 1-based list position if it has none."""
+    number = ep_obj.get("number") if isinstance(ep_obj, dict) else getattr(ep_obj, "number", None)
+    try:
+        return int(str(number).strip())
+    except (TypeError, ValueError):
+        return position
+
+
 def process_episode_download(
     index_season_selected: int,
     scrape_serie: Any,
@@ -198,21 +215,18 @@ def process_episode_download(
                 break
 
             # Update context tracker for the current episode
-            context_tracker.season = index_season_selected
-            context_tracker.episode = i_episode
             ep_obj = episodes[i_episode - 1]
+            ep_number = _episode_number(ep_obj, i_episode)
+            context_tracker.season = index_season_selected
+            context_tracker.episode = ep_number
             context_tracker.episode_name = (ep_obj.get("name") if isinstance(ep_obj, dict) else getattr(ep_obj, "name", None))
             context_tracker.poster_url = tmdb_artwork.resolve_episode_artwork_url(
-                context_tracker.series_tmdb_id, index_season_selected, i_episode
+                context_tracker.series_tmdb_id, index_season_selected, ep_number
             )
-
-            if not context_tracker.video_quality and is_cached():
-                console.print(f"[dim]Skipping episode {i_episode} of season {index_season_selected} — already in cache.")
-                continue
 
             # Trigger the download callback for the current episode
             try:
-                result = download_video_callback(episodes[i_episode - 1], index_season_selected, i_episode)
+                result = download_video_callback(ep_obj, index_season_selected, ep_number)
             except Exception as e:
                 logger.exception("Error downloading episode %s of season %s", i_episode, index_season_selected)
                 console.print(f"[red]Error downloading episode {i_episode} of season {index_season_selected}: {e}")
@@ -220,6 +234,10 @@ def process_episode_download(
 
             res = DownloadResult.from_raw(result)
             stopped, error_msg = res.stopped, res.error
+
+            if _is_cancelled_error(error_msg):
+                console.print("[yellow]Download cancelled by user.")
+                raise DownloadCancelled("Download cancelled by user.")
 
             # If callback signalled stop/failure, surface returned error (if any)
             if _is_user_stop_requested() or stopped:
@@ -257,6 +275,12 @@ def process_episode_download(
             # Map selection to indices
             list_episode_select = []
             for val in list_selection:
+                if context_tracker.audio_filter:
+                    exact = next((idx for idx, ep in enumerate(episodes, 1)
+                                  if _episode_number(ep, idx) == val), None)
+                    if exact is not None:
+                        list_episode_select.append(exact)
+                    continue
                 # 1. Check if it's a valid index (1-based)
                 if 1 <= val <= len(episodes):
                     list_episode_select.append(val)
@@ -294,21 +318,18 @@ def process_episode_download(
                 break
 
             # Update context tracker for the current episode
-            context_tracker.season = index_season_selected
-            context_tracker.episode = i_episode
             ep_obj = episodes[i_episode - 1]
+            ep_number = _episode_number(ep_obj, i_episode)
+            context_tracker.season = index_season_selected
+            context_tracker.episode = ep_number
             context_tracker.episode_name = (ep_obj.get("name") if isinstance(ep_obj, dict) else getattr(ep_obj, "name", None))
             context_tracker.poster_url = tmdb_artwork.resolve_episode_artwork_url(
-                context_tracker.series_tmdb_id, index_season_selected, i_episode
+                context_tracker.series_tmdb_id, index_season_selected, ep_number
             )
-
-            if not context_tracker.video_quality and is_cached():
-                console.print(f"[dim]Skipping episode {i_episode} of season {index_season_selected} — already in cache.")
-                continue
 
             # Trigger the download callback for the current episode
             try:
-                result = download_video_callback(episodes[i_episode - 1], index_season_selected, i_episode)
+                result = download_video_callback(ep_obj, index_season_selected, ep_number)
             except Exception as e:
                 logger.exception("Error downloading episode %s of season %s", i_episode, index_season_selected)
                 console.print(f"[red]Error downloading episode {i_episode} of season {index_season_selected}: {e}")
@@ -317,12 +338,17 @@ def process_episode_download(
             res = DownloadResult.from_raw(result)
             stopped, error_msg = res.stopped, res.error
 
+            if _is_cancelled_error(error_msg):
+                console.print("[yellow]Download cancelled by user.")
+                raise DownloadCancelled("Download cancelled by user.")
+
             # If callback signalled stop/failure, surface returned error (if any)
             if stopped or _is_user_stop_requested():
                 if _is_user_stop_requested():
                     break
                 if error_msg:
                     console.print(f"[red]Error: {error_msg}")
+                
                 console.print(f"[yellow]Warning: episode {i_episode} failed for season {index_season_selected}.")
                 failed_episodes.append(i_episode)
                 last_error = error_msg or last_error
@@ -339,7 +365,7 @@ def process_episode_download(
         if not downloaded_any:
             # Nothing downloaded for this season: propagate so the CLI exits
             # non-zero and the GUI marks the download Failed instead of Done.
-            raise RuntimeError(summary)
+            raise DownloadFailed(summary)
         
         console.print(f"[yellow]{summary}")
         logger.warning(summary)

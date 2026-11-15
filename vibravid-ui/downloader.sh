@@ -1,5 +1,5 @@
 #!/bin/bash
-# downloader.sh per VibraVid 1.4.x
+# downloader.sh per VibraVid 1.4.x e 1.5.x
 # Chiamato da app.py con le variabili: RICERCA, STAGIONE, EPISODI, SITE, STATUS_FILE
 #
 # Novità rispetto alla versione per 1.3.1:

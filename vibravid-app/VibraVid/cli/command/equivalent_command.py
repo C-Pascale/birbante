@@ -6,6 +6,32 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_EQUIVALENT_CMD_EXCLUDED_DESTS = {
+    "site",
+    "search",
+    "item",
+    "season",
+    "episode",
+    "down",
+    "stream_type",
+    "output",
+    "headers",
+    "license_url",
+    "license_headers",
+    "key",
+    "hls_method",
+    "hls_key",
+    "hls_iv",
+    "no_log",
+    "update",
+    "dep",
+    "queue_add",
+    "queue_run",
+    "queue_list",
+    "queue_remove",
+    "queue_clear",
+}
+
 
 class EquivalentCommandBuilder:
     _CONTEXT_TRACKER_FLAGS = (
@@ -57,7 +83,7 @@ class EquivalentCommandBuilder:
         parts = ["python", self._program_name, "-i", str(site)]
         parts += self._context_tracker_parts(context_tracker)
         parts += self._standard_flag_parts(args, parser, site_option_dests)
-        parts += self._site_option_parts(context_tracker)
+        parts += self._site_option_parts(context_tracker, parser)
 
         return " ".join(parts)
 
@@ -137,12 +163,14 @@ class EquivalentCommandBuilder:
             parts += self._flag_and_value(action.option_strings[-1], value)
         return parts
 
-    def _site_option_parts(self, context_tracker) -> list[str]:
+    def _site_option_parts(self, context_tracker, parser) -> list[str]:
+        flags = {action.dest: action.option_strings[-1] for action in parser._actions if action.option_strings}
         parts = []
         for dest, value in (getattr(context_tracker, "site_options", None) or {}).items():
-            if dest == "drm" or value in (None, False):
+            if dest == "drm" or dest in self._excluded_dests or value in (None, False):
                 continue
-            flag = "--" + dest.replace("_", "-")
+            
+            flag = flags.get(dest) or "--" + dest.replace("_", "-")
             parts += self._flag_and_value(flag, value)
         return parts
 
@@ -158,3 +186,6 @@ class EquivalentCommandBuilder:
         if text == "" or any(ch in text for ch in EquivalentCommandBuilder._SHELL_UNSAFE):
             return f'"{text}"'
         return text
+
+
+equivalent_command_builder = EquivalentCommandBuilder(excluded_dests=_EQUIVALENT_CMD_EXCLUDED_DESTS)

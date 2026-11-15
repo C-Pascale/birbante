@@ -11,10 +11,24 @@ from .checker import (
     check_ffmpeg,
     check_flux,
     check_mkvmerge,
+    check_mkvpropedit,
     check_velora,
     check_yt_dlp,
 )
 from .device_install import check_device_prd_path, check_device_wvd_path
+
+is_binary_installation = getattr(sys, "frozen", False)
+_ffmpeg_path = None
+_ffprobe_path = None
+_wvd_path = None
+_prd_path = None
+_velora_path = None
+_dovi_tool_path = None
+_mkvmerge_path = None
+_mkvpropedit_path = None
+_flux_path = None
+_initialized = False
+_init_lock = threading.Lock()
 
 
 def _is_alive(path) -> bool:
@@ -29,19 +43,6 @@ def _drop_cached(*names: str) -> None:
         binary_paths.invalidate_binary(f"{name}{ext}")
 
 
-is_binary_installation = getattr(sys, "frozen", False)
-_ffmpeg_path = None
-_ffprobe_path = None
-_wvd_path = None
-_prd_path = None
-_velora_path = None
-_dovi_tool_path = None
-_mkvmerge_path = None
-_flux_path = None
-_initialized = False
-_init_lock = threading.Lock()
-
-
 def _initialize_paths():
     """
     Resolve and cache all binary paths exactly once.
@@ -52,7 +53,7 @@ def _initialize_paths():
     """
     global _ffmpeg_path, _ffprobe_path
     global _wvd_path, _prd_path, _velora_path
-    global _dovi_tool_path, _mkvmerge_path, _flux_path
+    global _dovi_tool_path, _mkvmerge_path, _mkvpropedit_path, _flux_path
     global _initialized
 
     # Fast path: already initialized, return immediately.
@@ -70,6 +71,7 @@ def _initialize_paths():
         _velora_path = check_velora()
         _dovi_tool_path = check_dovi_tool()
         _mkvmerge_path = check_mkvmerge()
+        _mkvpropedit_path = check_mkvpropedit()
         _flux_path = check_flux()
         _initialized = True
 
@@ -159,12 +161,24 @@ def get_mkvmerge_path() -> str:
     return _mkvmerge_path
 
 
-def get_info_wvd(cdm_device_path):
+def get_mkvpropedit_path() -> str | None:
+    global _mkvpropedit_path
+    if not _initialized:
+        _initialize_paths()
+
+    if not _is_alive(_mkvpropedit_path):
+        _drop_cached("mkvpropedit")
+        _mkvpropedit_path = check_mkvpropedit()
+    
+    return _mkvpropedit_path
+
+
+def read_device_wvd(cdm_device_path) -> dict | None:
+    """Structured info of a Widevine .wvd: path, DeviceTypes name (CHROME / ANDROID), security level, model, kind (TV / Emulator / Phone)."""
     if cdm_device_path is None:
         return None
 
     from pywidevine.device import Device
-
     device = Device.load(cdm_device_path)
 
     info = {ci.name: ci.value for ci in device.client_id.client_info}
@@ -177,21 +191,25 @@ def get_info_wvd(cdm_device_path):
     )
 
     if "tv" in model.lower():
-        dev_type = "TV"
+        kind = "TV"
     elif is_emulator:
-        dev_type = "Emulator"
+        kind = "Emulator"
     else:
-        dev_type = "Phone"
+        kind = "Phone"
 
-    return (
-        f"[red]Load [cyan]{dev_type} [red]{cdm_device_path}[cyan] | "
-        f"[cyan]Security: [red]L{device.security_level} [cyan]| "
-        f"[cyan]Model: [red]{model} [cyan]| "
-        f"[cyan]SysID: [red]{device.system_id}"
-    )
+    return {
+        "system": "widevine",
+        "path": cdm_device_path,
+        "type": device.type.name,
+        "security_level": device.security_level,
+        "system_id": device.system_id,
+        "model": model,
+        "kind": kind,
+    }
 
 
-def get_info_prd(cdm_device_path):
+def read_device_prd(cdm_device_path) -> dict | None:
+    """Structured info of a PlayReady .prd: path, certificate type, security level, manufacturer / model."""
     if cdm_device_path is None:
         return None
 
@@ -216,8 +234,65 @@ def get_info_prd(cdm_device_path):
         model = un_pad(mfr.attribute.model_name)
         model_number = un_pad(mfr.attribute.model_number)
 
+    return {
+        "system": "playready",
+        "path": cdm_device_path,
+        "type": cert_type,
+        "security_level": security_level,
+        "manufacturer": manufacturer,
+        "model": model,
+        "model_number": model_number,
+    }
+
+
+def get_info_wvd(cdm_device_path):
+    info = read_device_wvd(cdm_device_path)
+    if info is None:
+        return None
+
     return (
-        f"[red]Load [cyan]{cert_type} [red]{cdm_device_path}[cyan] | "
-        f"[cyan]Security: [red]SL{security_level} [cyan]| "
-        f"[cyan]Model: [red]{manufacturer} {model} {model_number} [cyan]"
+        f"[red]Load [cyan]{info['kind']} [red]{info['path']}[cyan] | "
+        f"[cyan]Security: [red]L{info['security_level']} [cyan]| "
+        f"[cyan]Model: [red]{info['model']} [cyan]| "
+        f"[cyan]SysID: [red]{info['system_id']}"
     )
+
+
+def get_info_prd(cdm_device_path):
+    info = read_device_prd(cdm_device_path)
+    if info is None:
+        return None
+
+    return (
+        f"[red]Load [cyan]{info['type']} [red]{info['path']}[cyan] | "
+        f"[cyan]Security: [red]SL{info['security_level']} [cyan]| "
+        f"[cyan]Model: [red]{info['manufacturer']} {info['model']} {info['model_number']} [cyan]"
+    )
+
+
+def resolve_service_cdm_info(site_name: str | None, height: int | None = None) -> dict:
+    """Resolve the best available CDM for the given site and height, returning structured info for both Widevine and PlayReady."""
+    from .device_install import describe_remote_cdm, resolve_cdm
+
+    chosen = resolve_cdm(site_name, height)
+
+    def describe(system: str, path: str | None, remote: dict | None, reader, local: dict | None = None) -> dict | None:
+        if local:
+            from VibraVid.core.drm.cdm.local.local_cdm import describe_local_cdm
+            return {"system": system, "path": local.get("path"), "remote": False, "local": True, **describe_local_cdm(local)}
+        
+        if remote:
+            return {"system": system, "path": None, "remote": True, **describe_remote_cdm(remote)}
+        
+        if not path:
+            return None
+        
+        try:
+            return {**reader(path), "remote": False}
+        except Exception as e:
+            return {"path": path, "remote": False, "error": str(e)}
+
+    return {
+        "widevine": describe("widevine", chosen.wvd_path, chosen.widevine_remote, read_device_wvd, chosen.widevine_local),
+        "playready": describe("playready", chosen.prd_path, chosen.playready_remote, read_device_prd, chosen.playready_local),
+    }

@@ -8,10 +8,11 @@ from rich.prompt import Prompt
 from VibraVid.core.downloader import HLS_Downloader, MP4_Downloader
 from VibraVid.core.ui.tracker import context_tracker
 from VibraVid.player.vixcloud import VideoSourceAnime
-from VibraVid.services._base import Entries, anime_folder, movie_folder, site_constants
+from VibraVid.services._base import Entries, anime_folder, movie_folder, print_episode_header, site_constants
 from VibraVid.services._base.tv_display_manager import manage_selection, map_episode_path, map_movie_path
 from VibraVid.services._base.tv_download_manager import _is_user_stop_requested
 from VibraVid.utils import config_manager, os_manager, start_message
+from VibraVid.utils.media.anime_naming import series_name_and_year
 
 from .scrapper import ScrapeSerieAnime
 
@@ -32,16 +33,17 @@ def download_film(select_title: Entries):
     # Set up video source (only configure scrape_serie now)
     scrape_serie.setup(None, select_title.id, select_title.slug)
     scrape_serie.is_series = False
+    scrape_serie.movie_identity = (select_title.name or select_title.slug, getattr(select_title, "year", None))
     obj_episode = scrape_serie.get_info_episode(0)
     return download_episode(obj_episode, 0, scrape_serie, video_source)
 
 
-def download_episode(obj_episode, index_select, scrape_serie, video_source):
+def download_episode(obj_episode, index_select, scrape_serie, video_source, season_number=1):
     """
     Downloads a specific episode from the specified season.
     """
     start_message()
-    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} -> [cyan]{scrape_serie.series_name} ([cyan]E{obj_episode.number}) \n")
+    print_episode_header(scrape_serie.series_name, episode=obj_episode.number)
 
     # Collect mp4 url
     video_source.get_embed(obj_episode.id, not DOWNOAD_HLS)
@@ -56,20 +58,15 @@ def download_episode(obj_episode, index_select, scrape_serie, video_source):
             episode_number = 1
         episode_name = f"Episode {obj_episode.number}"
 
-        season_number = getattr(context_tracker, "season", None) or 1
-        try:
-            season_number = int(season_number)
-        except (TypeError, ValueError):
-            season_number = 1
-
         # Add episode information to context tracker
         context_tracker.season = season_number
         context_tracker.episode = episode_number
         context_tracker.episode_name = episode_name
 
+        series_name, series_year = getattr(scrape_serie, "series_identity", None) or (scrape_serie.series_name, None)
         path_components, filename = map_episode_path(
-            series_name=scrape_serie.series_name,
-            series_year=None,
+            series_name=series_name,
+            series_year=series_year,
             season_number=season_number,
             episode_number=episode_number,
             episode_name=episode_name,
@@ -78,7 +75,8 @@ def download_episode(obj_episode, index_select, scrape_serie, video_source):
         mp4_path = os_manager.get_sanitize_path(anime_folder(*path_components))
         mp4_name = filename
     else:
-        path_components, filename = map_movie_path(scrape_serie.series_name, None)
+        movie_name, movie_year = getattr(scrape_serie, "movie_identity", (scrape_serie.series_name, None))
+        path_components, filename = map_movie_path(movie_name, movie_year)
         mp4_path = os_manager.get_sanitize_path(movie_folder(*path_components))
         mp4_name = filename
 
@@ -127,7 +125,16 @@ def download_series(
         scrape_serie = ScrapeSerieAnime(site_constants.FULL_URL)
         scrape_serie.setup(None, select_title.id, select_title.slug)
 
+    # One "Title (Year)" folder for every season/part/dub of the show (TMDB via the MAL/AniList crosswalk)
+    scrape_serie.series_identity = series_name_and_year(
+        getattr(select_title, "name", None) or scrape_serie.series_name,
+        mal_id=getattr(select_title, "mal_id", None),
+        anilist_id=getattr(select_title, "anilist_id", None),
+        tmdb_id=getattr(select_title, "tmdb_id", None),
+    )
+
     video_source = VideoSourceAnime(site_constants.FULL_URL)
+    season_number = int(season_selection) if str(season_selection or "").isdigit() and int(season_selection) > 0 else 1
 
     # Get episode information
     episoded_count = scrape_serie.get_count_episodes()
@@ -156,7 +163,7 @@ def download_series(
         if obj_episode is None:
             return None, False, f"Episode {list_episode_select[0]} not found"
         path, _, msg_error = unpack_download_result(
-            download_episode(obj_episode, index_select, scrape_serie, video_source)
+            download_episode(obj_episode, index_select, scrape_serie, video_source, season_number)
         )
 
         if msg_error:
@@ -177,7 +184,7 @@ def download_series(
 
             try:
                 _, _kill, msg_error = unpack_download_result(
-                    download_episode(obj_episode, index_select, scrape_serie, video_source)
+                    download_episode(obj_episode, index_select, scrape_serie, video_source, season_number)
                 )
             except Exception as e:
                 console.print(f"[red]Error in episode {i_episode}: {e}")

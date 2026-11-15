@@ -159,8 +159,9 @@ def _site_view(options: list[dict], selected: str, page: int, token: str) -> tup
 
 def is_allowed(event) -> bool:
     state.cfg.refresh()
-    allowed = state.cfg.allowed_users
-    return not allowed or event.sender_id in allowed
+    if not state.cfg.restricted:
+        return True
+    return event.sender_id in state.cfg.allowed_users
 
 
 async def deny(event) -> None:
@@ -179,7 +180,7 @@ def _cb_parts(event) -> list[str]:
 def _poster_url(item: dict) -> str | None:
     """Poster/thumbnail URL from a search result's payload (TMDB or site-provided), if any."""
     poster = (item.get("payload") or {}).get("poster")
-    if not poster or "via.placeholder.com" in poster:
+    if not poster or urllib.parse.urlparse(poster).hostname == "via.placeholder.com":
         return None
     return poster
 

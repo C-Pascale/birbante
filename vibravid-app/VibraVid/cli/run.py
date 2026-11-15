@@ -13,33 +13,51 @@ from pathlib import Path
 from rich.console import Console
 from rich.prompt import Prompt
 
-from VibraVid.cli.command.download import handle_direct_download, handle_direct_download_json
-from VibraVid.cli.command.equivalent_command import EquivalentCommandBuilder
+from VibraVid.cli.command.download import handle_direct_download, handle_import
+from VibraVid.cli.command.equivalent_command import equivalent_command_builder
 from VibraVid.cli.command.global_search import global_search as call_global_search
 from VibraVid.cli.command.limits import add_limit_arguments, apply_limits
 from VibraVid.cli.command.queue import add_queue_arguments, handle_queue_dispatch
-from VibraVid.core.downloader.base import get_written_track_files
+from VibraVid.cli.site_menu import SiteMenu
+from VibraVid.core.downloader.util._export import get_written_exports
 from VibraVid.core.ui.bar_manager import DownloadBarManager
 from VibraVid.core.ui.tracker import context_tracker
 from VibraVid.services._base import load_search_functions
 from VibraVid.services._base.site_extra_args import resolve_persisted_site_options
+from VibraVid.services._base.site_loader import site_codes
+from VibraVid.setup import CLI_ORIGIN, parse_cdm_cli, validate_cdm_settings
 from VibraVid.setup.binary_paths import binary_paths
 from VibraVid.setup.system import (
     _initialize_paths,
     get_ffmpeg_path,
     get_ffprobe_path,
 )
-from VibraVid.utils import config_manager, get_log_file_path, setup_logger, start_message
+from VibraVid.utils import (
+    config_manager,
+    disk_cache,
+    get_log_file_path,
+    os_manager,
+    setup_logger,
+    start_message,
+)
+from VibraVid.utils.bootstrap import _startup_prefetch
 from VibraVid.utils.hooks import execute_hooks, get_last_hook_context
 from VibraVid.utils.upload import binary_update, git_update
+from VibraVid.utils.upload.update import (
+    auto_check_enabled,
+    check_for_updates,
+    maybe_auto_update_binaries,
+    update_command,
+)
 from VibraVid.utils.upload.version import __title__, __version__
 
 console = Console()
 msg = Prompt()
 logger = logging.getLogger(__name__)
 
-COLOR_MAP = {"anime": "red", "film_serie": "yellow", "serie": "green", "song": "grey35", "tor": "blue"}
-CATEGORY_MAP = {1: "anime", 2: "Film_serie", 3: "serie", 4: "tor", 5: "song"}
+COLOR_MAP = {"anime": "red", "serie": "dark_orange", "song": "grey35", "live": "magenta", "tor": "yellow"}
+CATEGORY_ALIASES = {"film_serie": "serie"}  # services declaring Film_Serie are listed under Serie
+CATEGORY_LABELS = {"serie": "Serie/Film"}
 
 CLOSE_CONSOLE = config_manager.config.get_bool("DEFAULT", "close_console")
 PERSISTENT_ARGS = {"use_proxy", "proxy_scope", "extension", "close_console"}
@@ -48,36 +66,11 @@ _VERSION_FLAGS = {
     "FFprobe": ["-version"],
     "dovi_tool": ["--version"],
     "mkvmerge": ["--version"],
+    "mkvpropedit": ["--version"],
     "yt-dlp": ["--version"],
     "deno": ["--version"],
 }
-
-_EQUIVALENT_CMD_EXCLUDED_DESTS = {
-    "site",
-    "search",
-    "item",
-    "season",
-    "episode",
-    "down",
-    "stream_type",
-    "output",
-    "headers",
-    "license_url",
-    "license_headers",
-    "key",
-    "hls_method",
-    "hls_key",
-    "hls_iv",
-    "no_log",
-    "update",
-    "dep",
-    "queue_add",
-    "queue_run",
-    "queue_list",
-    "queue_remove",
-    "queue_clear",
-}
-equivalent_command_builder = EquivalentCommandBuilder(excluded_dests=_EQUIVALENT_CMD_EXCLUDED_DESTS)
+_DRM_ALIASES = {"wv": "widevine", "pr": "playready"}
 
 
 def run_function(func: Callable[..., None], search_terms: str | None = None, selections: dict | None = None) -> None:
@@ -90,6 +83,7 @@ def run_function(func: Callable[..., None], search_terms: str | None = None, sel
 
 def force_exit():
     """Force script termination in any context."""
+    os_manager.wait_pending_deletes()
     logger.info("Forcing script termination.")
     sys.exit(0)
 
@@ -109,8 +103,9 @@ def _resolve_site_module(site_value, search_functions):
         return None
 
     key = site_value.strip().lower()
+    codes = site_codes(func.module_name for func in search_functions.values())
     for func in search_functions.values():
-        if key == str(func.indice) or key == func.module_name.lower():
+        if key == str(func.indice) or key == func.module_name.lower() or key == codes.get(func.module_name.lower()):
             try:
                 return func.get_module()
             except Exception:
@@ -140,6 +135,12 @@ def _print_site_only_help(site_value, site_module):
     raise SystemExit(0)
 
 
+def _drm_name(value: str) -> str:
+    """argparse type for --drm: lower-case, with wv/pr as short names."""
+    value = str(value).strip().lower()
+    return _DRM_ALIASES.get(value, value)
+
+
 def setup_argument_parser(search_functions, site_module=None, extra_site_modules=None):
     """Setup and return configured argument parser."""
     module_info = {}
@@ -148,20 +149,25 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
 
     available_names = ", ".join(sorted(module_info.keys()))
     available_indices = ", ".join([f"{idx}={name.capitalize()}" for name, idx in sorted(module_info.items(), key=lambda x: x[1])])
+    codes = site_codes(module_info)
+    available_codes = ", ".join([f"{codes[name.lower()]}={name.capitalize()}" for name in sorted(module_info, key=module_info.get)])
 
     parser = argparse.ArgumentParser(
         description="Script to download movies, series and anime.",
         formatter_class=argparse.RawTextHelpFormatter,
-        epilog=f"Sites by name:  {available_names}\nSites by index: {available_indices}",
+        epilog=f"Sites by name:  {available_names}\nSites by index: {available_indices}\nSites by code:  {available_codes}",
     )
+    parser.add_argument("--migrate-config", nargs="?", metavar="DIR", help="Migrate config.json/login.json locally (default: Conf); use --migrate-config --help for migration options")
 
     # ── Search & selection
     search_group = parser.add_argument_group("Search & selection")
     search_group.add_argument("-s", "--search", default=None, metavar="QUERY", help="Search terms")
-    search_group.add_argument("-i", dest="site", type=str, metavar="NAME|INDEX", help="Target site (name or index)")
+    search_group.add_argument("-i", dest="site", type=str, metavar="NAME|INDEX|CODE", help="Target site (name, index or short code)")
     search_group.add_argument("--global", dest="global_search", action="store_true", help="Search across all sites")
     search_group.add_argument("--category", type=int, metavar="N", help="Category filter for global search\n  1=Anime  2=Movies/Series  3=Series  4=Movies",)
     search_group.add_argument("--item", type=int, default=None, metavar="N", help="Select the Nth search result directly, 0-based (requires -i and --search)",)
+    search_group.add_argument("--item-title", dest="item_title", type=str, default=None, metavar="TITLE", help="With --item: pick the result whose title matches TITLE (and --item-year) instead of trusting the index, which can shift between searches")
+    search_group.add_argument("--item-year", dest="item_year", type=int, default=None, metavar="YEAR", help="With --item-title: also require this release year")
     search_group.add_argument("--year", type=str, metavar="RANGE", help='Year filter, e.g. "2020" or "1990-2015"')
 
     # ── Series navigation
@@ -172,8 +178,8 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     # ── Track selection
     track_group = parser.add_argument_group("Track selection")
     track_group.add_argument("-sv", "--video", type=str, metavar="SPEC", help='Video track filter (e.g. "best", "1080p", "r=1080:c=hvc1:f=best")')
-    track_group.add_argument("-sa", "--audio", type=str, metavar="SPEC", help='Audio track filter (e.g. "ita|it", "l=ita:c=aac:f=best")')
-    track_group.add_argument("-ss", "--subtitle", type=str, metavar="SPEC", help='Subtitle track filter (e.g. "ita|eng")')
+    track_group.add_argument("-sa", "--audio", "--audio-langs", dest="audio", type=str, metavar="SPEC", help='Audio track filter (e.g. "ita|it", "l=ita:c=aac:f=best")')
+    track_group.add_argument("-ss", "--subtitle", "--sub-langs", dest="subtitle", type=str, metavar="SPEC", help='Subtitle track filter (e.g. "ita|eng"); also the subtitle languages for --yt-dlp')
     track_group.add_argument("--skip-no-match", dest="skip_no_match", action="store_true", help="Skip the whole download if -sv/-sa/-ss matches no track, instead of falling back to the best available one")
 
     # ── Download options
@@ -184,10 +190,14 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     dl_opts.add_argument( "--proxy-scope", dest="proxy_scope", type=str, choices=["scrap", "down", "scrap+down"], metavar="scrap|down|scrap+down", help="Where to apply the proxy: scraping only, downloads only, or both")
     dl_opts.add_argument("--close-console", dest="close_console", type=str, choices=["true", "false"],metavar="true|false", help="Exit after last download (overrides config)")
     dl_opts.add_argument("--no-vault-cache", dest="bypass_vault_cache", action="store_const", const=True, default=None, help="Bypass DRM key vault cache; force a fresh CDM license request every run (for dynamic/time-sensitive tokens)")
+    dl_opts.add_argument("--cdm", dest="cdm", action="append", metavar="CDM", default=None, help="CDM for this run, overriding login.toml and config.toml: a .wvd/.prd file name, 'search', or a remote CDM id. Repeatable (one per DRM system); JSON accepted for quality rules")
+    dl_opts.add_argument("--user-profile", dest="user_profile", metavar="N|NAME", default=None, help="Account profile for this run, overriding 'profile' in login.toml: its number in the service's profile list (1, 2, ...) or its name. Only for services that support profile selection")
     dl_opts.add_argument("--http-version", dest="http_version", choices=["1.1", "2", "3"], default=None, help="HTTP version Velora uses for segment downloads (default: 1.1 — safest for ~99%% of CDNs). Use 2 for CDNs with aggressive anti-bot fingerprinting that block HTTP/1.1-only ALPN (e.g. phncdn/Pornhub)")
+    dl_opts.add_argument("--max-speed", dest="max_speed_mbps", type=float, metavar="MB/s", default=None, help="Cap the segment download rate in MB/s (0 = unlimited). Applies to each stream (video/audio) separately. Useful for CDNs that throttle clients exceeding a speed threshold")
     dl_opts.add_argument("--no-decrypt", dest="skip_decrypt", action="store_true", help="Debug switch: don't decrypt at all (neither in-flight per-segment nor the post-download pass)")
     dl_opts.add_argument("--no-livemux", dest="no_livemux", action="store_true", help="Disable the streaming-mux fast path for this run and always fall back to the normal post-download join_media() pass. Fast path is on by default")
-    dl_opts.add_argument("--livemux", dest="force_livemux", action="store_true", help="Force-enable the streaming-mux fast path for this run even if the current service does not opt in via _live_mux = True. Off by default")
+    dl_opts.add_argument("--livemux", dest="force_livemux", action="store_true", help="Force-enable the streaming-mux fast path for this run even if process.live_mux (login.toml) / PROCESS.use_live_mux (config.toml) are not true. Encrypted tracks still need live decryption")
+    dl_opts.add_argument("--no-live-decrypt", dest="no_live_decrypt", action="store_true", help="Disable in-flight (per-segment) decryption for this run: segments are decrypted after the download instead. In-flight decryption is on only with process = { live_decrypt = true } in login.toml (per service) or DOWNLOAD.use_live_decrypt = true")
     dl_opts.add_argument("--no-concurrent", dest="no_concurrent", action="store_true", help="Download video, audio and subtitles sequentially instead of simultaneously for this run. Concurrent download is on by default")
     dl_opts.add_argument("--log-decryptor-output", dest="log_decryptor_output", action="store_const", const=True, default=None, help="Write flux's own stdout+stderr lines to the log file as they run, tagged with the engine name (e.g. [FLUX]) instead of [INFO]")
     dl_opts.add_argument("--sidecars", dest="write_sidecars", action="store_const", const=True, default=None, help="Write a Kodi/Jellyfin/Emby <name>.nfo plus a poster (films) or thumb (episodes) next to each downloaded file, only for a reliable metadata match (overrides DOWNLOAD.write_sidecars)")
@@ -198,18 +208,25 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     dl_opts.add_argument("--progress-interval", dest="progress_interval", type=float, metavar="SECONDS", help="Seconds between lines with --plain-progress (default 5)")
     dl_opts.add_argument("--abc", dest="abc", action="store_true", help="Anonymize printed kid/key pairs, masking alternating characters with '?'")
     dl_opts.add_argument("--resolve-only", dest="resolve_only", action="store_true",help="Only resolve & cache the master playlist without downloading.",)
+    dl_opts.add_argument("--export", dest="export_file", nargs="?", const="", default=None, metavar="FILE", help="Resolve tracks and keys but don't download: write them to a JSON file (default: .cache/export/<site>_<type>_<title>.json) to download later with --import. Works with MP4/HLS/DASH/ISM. The file holds the keys")
+    dl_opts.add_argument("--export-minimal", dest="export_minimal", action="store_true", help="With --export: leave every link (manifest, mp4 and per-track) and the track list out of the file. The file can then no longer be used with --import")
+
+    # ── Remote server
+    remote_group = parser.add_argument_group("Remote server")
+    remote_group.add_argument("--server", dest="server", nargs="?", const="", default=None, metavar="NAME", help="Resolve on a remote VibraVid server (Conf/remote.json -> remote_services) and download locally. NAME may be omitted when only one server is configured. Needs -i SITE and -s QUERY")
+    remote_group.add_argument("--server-opt", dest="server_opt", action="append", metavar="KEY=VALUE", help="Service option forwarded to the server (e.g. drm=playready, store=US, atmos=true). Repeatable")
 
     # ── Direct download
     dl_group = parser.add_argument_group("Direct download (--down)")
     dl_group.add_argument("--down", metavar="URL", help="Stream URL to download directly (MP4 / HLS / DASH / ISM)")
-    dl_group.add_argument("--down-json", dest="down_json", metavar="PATH", help="Path to a TRACKS_JSON file (see debug_track_json) — runs every entry's 'cmd' automatically, in sequence.")
+    dl_group.add_argument("--import", dest="import_file", metavar="FILE", help="Download every entry of a JSON file written by --export, in sequence (no search, no CDM needed when the keys were exported).")
     dl_group.add_argument("--type", dest="stream_type", choices=["auto", "mp4", "hls", "dash", "ism", "yt-dlp"], default="auto", help="Force the stream type instead of auto-detecting (default: auto)")
     dl_group.add_argument("-o", "--output", metavar="PATH", help="Output file path (extension auto-appended if omitted)")
     dl_group.add_argument("--headers", action="append", metavar="Key:Value", help="HTTP header. Repeatable.")
     dl_group.add_argument("--license-url", dest="license_url", metavar="URL", help="DRM license server URL (Widevine / PlayReady)")
     dl_group.add_argument("--license-headers", dest="license_headers", action="append", metavar="Key:Value", help="HTTP header for DRM license request. Repeatable.")
     dl_group.add_argument("--key", action="append", metavar="KID:KEY", help="Decryption key in KID:KEY hex format. Repeatable.")
-    dl_group.add_argument("--drm", choices=["widevine", "playready", "auto"], default="auto", help="DRM system (default: auto)")
+    dl_group.add_argument("--drm", type=_drm_name, choices=["widevine", "playready"], default=None, help="DRM system: widevine (wv) or playready (pr) (default: widevine)")
     dl_group.add_argument("--hls-method", dest="hls_method", choices=["AES_128", "NONE"], default=None, help="Override the HLS segment encryption method, ignoring the manifest's own #EXT-X-KEY tag (or supplying one when it has none). NONE forces every segment to be treated as already clear (skips decrypt); AES_128 forces AES-128-CBC (pair with --hls-key/--hls-iv).")
     dl_group.add_argument("--hls-key", dest="hls_key", metavar="HEX|BASE64|FILE", default=None, help="Raw AES-128 key to use instead of fetching URI= from the manifest's #EXT-X-KEY tag.")
     dl_group.add_argument("--hls-iv", dest="hls_iv", metavar="HEX", default=None, help="IV to use instead of the manifest's IV=0x... (or the implicit per-segment IV).")
@@ -228,11 +245,13 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     dl_group.add_argument("--interactive-format", dest="interactive_format", action="store_true", help="Show the available yt-dlp formats and prompt for the format ID before downloading")
     dl_group.add_argument("--extract-audio", dest="extract_audio", action="store_true", help="Extract audio with yt-dlp")
     dl_group.add_argument("--audio-format", dest="audio_format", metavar="FORMAT", help="Audio format for yt-dlp extraction (e.g. mp3, m4a, wav, opus)")
-    dl_group.add_argument("--audio-quality", dest="audio_quality", metavar="QUALITY", help="Audio quality for yt-dlp extraction (e.g. 0, 5, 8k)")
+    dl_group.add_argument("--audio-quality", dest="audio_quality", metavar="QUALITY", help="Audio quality for yt-dlp extraction (e.g. 0, 5, 8k); Rakuten TV: audio layout 2.0 (stereo AAC, default) or 5.1 (E-AC-3)")
     dl_group.add_argument("--playlist-end", dest="playlist_end", type=int, metavar="N", help="Only process the first N entries of a playlist")
-    dl_group.add_argument("--sub-langs", dest="sub_langs", metavar="LANGS", help="Comma-separated subtitle languages (e.g. it,en)")
     dl_group.add_argument("--write-subs", dest="write_subs", action="store_true", help="Write subtitles")
     dl_group.add_argument("--write-auto-subs", dest="write_auto_subs", action="store_true", help="Write auto-generated subtitles")
+    dl_group.add_argument("--cookies-from-browser", dest="cookies_from_browser", metavar="BROWSER", help="Load cookies from a browser for yt-dlp (e.g. chrome, firefox, edge, 'chrome:Profile 1'). Fixes YouTube's 'Sign in to confirm you're not a bot' page.")
+    dl_group.add_argument("--cookies", dest="cookies_file", metavar="FILE", help="Netscape cookies.txt file passed to yt-dlp as --cookies. Alternative to --cookies-from-browser.")
+    dl_group.add_argument("--extractor-args", dest="extractor_args", action="append", metavar="IE:ARGS", help="Extra yt-dlp extractor arguments, repeatable (e.g. 'youtube:player_client=web_safari').")
 
     # ── Utility
     util_group = parser.add_argument_group("Utility")
@@ -240,10 +259,14 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     util_group.add_argument("--no-log", action="store_true", help="Disable log file for this run")
     util_group.add_argument("--no-manifest-info", action="store_true", help="Don't print the parsed manifest/streams table")
     util_group.add_argument("-UP", "--update", action="store_true", help="Auto-update to latest version (binary only)")
+    util_group.add_argument("--skip-update-check", action="store_true", help="Skip the automatic interactive CLI update check")
+    util_group.add_argument("--check-update", action="store_true", help="Check GitHub Releases for a newer version and exit (no download)")
     util_group.add_argument("--binary-update", dest="binary_update", action="store_true", help="Check all managed binaries, including yt-dlp and Deno, against AstraeLabs/Binary")
     util_group.add_argument("--dep", action="store_true", help="Show dependency paths (config, services, binaries)")
-    util_group.add_argument("--amazon-music-login", dest="amazon_music_login", action="store_true", help="Log in to Amazon Music via direct API device registration (no proxy/CA needed).")
-    util_group.add_argument("--amazon-music-logout", dest="amazon_music_logout", action="store_true", help="Remove stored Amazon Music credentials from login.json.")
+    util_group.add_argument("--vault-import", dest="vault_import", metavar="PATH", help="Send the keys of a local vault .db (or every vault.db in a folder, e.g. .cache/services) to the server of [DRM.vault.default], then exit. The server skips keys it already has. The service is the folder name under .cache/services/, else --meta-site, else 'generic'")
+    util_group.add_argument("--vault-import-all", dest="vault_import_all", action="store_true", help="With --vault-import: send the keys already imported again too")
+    util_group.add_argument("--vault-import-dry-run", dest="vault_import_dry_run", action="store_true", help="With --vault-import: only count the keys to send")
+    util_group.add_argument("--clear", dest="clear", action="store_true", help="Delete the cached login/session tokens of the service selected with -i before running (use after changing account/cookies). Requires -i; never touches other services.")
     util_group.add_argument("--version", action="version", version=f"{__title__} {__version__}")
 
     # ── Queue
@@ -282,6 +305,11 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     return parser, site_option_dests
 
 
+def normalize_lang_list(spec: str) -> str:
+    """Accept comma-separated plain language lists ("it,en") as the "it|en" the track filters expect."""
+    return spec if any(c in spec for c in "=:") else "|".join(t for t in re.split(r"[,|\s]+", spec) if t)
+
+
 def apply_config_updates(args):
     """Apply command line arguments to configuration."""
     arg_mappings = {
@@ -290,6 +318,7 @@ def apply_config_updates(args):
         "subtitle": "DOWNLOAD.select_subtitle",
         "use_proxy": "REQUESTS.use_proxy",
         "use_curl_cffi": "DOWNLOAD.use_curl_cffi_segments",
+        "max_speed_mbps": "DOWNLOAD.max_speed_mbps",
         "write_sidecars": "DOWNLOAD.write_sidecars",
         "metadata_provider": "DEFAULT.metadata_provider",
         "proxy_scope": "REQUESTS.proxy_scope",
@@ -307,6 +336,9 @@ def apply_config_updates(args):
 
         if arg_name == "close_console" and isinstance(val, str):
             val = val.lower() == "true"
+
+        if arg_name in ("audio", "subtitle"):
+            val = normalize_lang_list(val)
 
         if arg_name in PERSISTENT_ARGS:
             persistent_updates[config_key] = val
@@ -333,15 +365,19 @@ def _apply_interactive_site_options(selected_module_name, site_module_name):
 
 
 def build_site_options(args, parser, site_option_dests, site_module_name):
-    """Merge this run's site-specific CLI values with the site's persisted `extra_args` (login.json)"""
+    """Merge this run's site-specific CLI values with the site's `args` from login.toml"""
     persisted = resolve_persisted_site_options(site_module_name) if site_module_name else {}
-    site_options = {"drm": getattr(args, "drm", None), "key": getattr(args, "key", None)}
+    site_options = {"drm": getattr(args, "drm", None), "user_profile": getattr(args, "user_profile", None)}
     for dest in site_option_dests:
         cli_val = getattr(args, dest, None)
         if cli_val != parser.get_default(dest):
             site_options[dest] = cli_val  # explicit CLI flag wins
         else:
             site_options[dest] = persisted.get(dest, cli_val)
+
+    global_key = getattr(args, "key", None)
+    if global_key:
+        site_options["key"] = global_key
 
     return site_options
 
@@ -352,18 +388,48 @@ def build_function_mappings(search_functions):
     choice_labels = {}
     module_name_to_function = {}
 
+    codes = site_codes(func.module_name for func in search_functions.values())
     for func in search_functions.values():
         module_name = func.module_name
         module_name_to_function[module_name.lower()] = func
-        if getattr(func, "hide", False):
-            continue
+        module_name_to_function.setdefault(codes[module_name.lower()], func)  # short code, resolved like a name (-i)
 
         site_index = str(func.indice)
         input_to_function[site_index] = func
-        choice_labels[site_index] = (module_name.capitalize(), func.use_for.lower())
+        use_for = func.use_for.lower()
+        choice_labels[site_index] = (module_name.capitalize(), CATEGORY_ALIASES.get(use_for, use_for))
 
     logger.debug(f"Built function mappings: {input_to_function.keys()} and module names: {module_name_to_function.keys()}")
     return input_to_function, choice_labels, module_name_to_function
+
+
+def clear_args_error(args):
+    """Error message when --clear is used without -i (it never acts globally), else None."""
+    if getattr(args, "clear", False) and not getattr(args, "site", None):
+        return "--clear requires -i <service>: it only clears the cache of the selected service."
+    return None
+
+
+def _resolve_item_index(media_list, index: int, title: str | None, year: int | None) -> int:
+    """Index of the result matching *title* (and *year*); falls back to *index* when nothing matches."""
+    if not title:
+        return index
+
+    def norm(value) -> str:
+        return " ".join(re.sub(r"[^\w\s]", "", str(value or "").lower()).split())
+
+    wanted = norm(title)
+    for pos, entry in enumerate(media_list):
+        name = getattr(entry, "name", None) or getattr(entry, "title", None)
+        if norm(name) != wanted:
+            continue
+        entry_year = str(getattr(entry, "year", "") or "").split("-")[0].strip()
+        if year is not None and entry_year.isdigit() and int(entry_year) != year:
+            continue
+        return pos
+
+    logger.warning(f"--item-title '{title}' not found among {len(media_list)} results, using --item {index}.")
+    return index
 
 
 def handle_direct_site_selection(args, input_to_function, module_name_to_function, search_terms, selections=None):
@@ -381,6 +447,14 @@ def handle_direct_site_selection(args, input_to_function, module_name_to_functio
 
     context_tracker.cli_site = args.site
 
+    if getattr(args, "clear", False):
+        service = func_to_run.module_name
+        removed = disk_cache.clear_service(service)
+        if removed:
+            console.print(f"[yellow][+][/yellow] --clear: removed {removed} cached file(s) for {service}")
+        else:
+            console.print(f"[yellow][+][/yellow] --clear: no cached data for {service}")
+
     # Direct result selection by index (--item N, 0 = first result)
     requested_index = args.item
     if requested_index is not None and search_terms:
@@ -393,6 +467,7 @@ def handle_direct_site_selection(args, input_to_function, module_name_to_functio
 
         media_list = getattr(database, "media_list", None) if database else None
         if media_list:
+            requested_index = _resolve_item_index(media_list, requested_index, getattr(args, "item_title", None), getattr(args, "item_year", None))
             if 0 <= requested_index < len(media_list):
                 logger.info(f"Direct item selection: executing result at index {requested_index} directly.")
                 context_tracker.cli_search = search_terms
@@ -412,14 +487,31 @@ def handle_direct_site_selection(args, input_to_function, module_name_to_functio
     return True
 
 
+def _show_update_notice(info: dict) -> None:
+    if not info["available"]:
+        return
+    
+    tag = info["latest"]
+    tag_url = tag if str(tag).startswith("v") else f"v{tag}"
+    link = f"[link=https://github.com/AstraeLabs/VibraVid/releases/tag/{tag_url}]{tag}[/link]"
+    if info["mode"] == "installer":
+        hint = "Run with [#FFD60A]-UP [#00BCD4]to auto-update"
+    else:
+        hint = f"Update with: [#FFD60A]{update_command(info['mode'])}"
+    console.print(f"\n[red]   New [#00BCD4]version available: [#FFD60A]{link} [dim]·[/] [#00BCD4]{hint}\n")
+
+
 def get_user_site_selection(args, choice_labels):
     """Get site selection from user (interactive or category-based)."""
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        return SiteMenu(choice_labels, COLOR_MAP, console, CATEGORY_LABELS).run()
+
     counts: dict[str, int] = {}
     for _key, (_name, cat) in choice_labels.items():
         counts[cat] = counts.get(cat, 0) + 1
         
     legend_text = "  ".join(
-        [f"[{color}]{cat.capitalize()}({counts.get(cat, 0)})[/{color}]" for cat, color in COLOR_MAP.items()]
+        [f"[{color}]{CATEGORY_LABELS.get(cat, cat.capitalize())}({counts.get(cat, 0)})[/{color}]" for cat, color in COLOR_MAP.items()]
     )
     console.print(f"\n  [cyan]Category: {legend_text}")
     console.print()
@@ -428,11 +520,12 @@ def get_user_site_selection(args, choice_labels):
     name_width = max([len(label[0]) for label in choice_labels.values()] + [len("(global) Global")])
     cell_width = name_width + 4  # "12:" + space + name
     site_entries = [
-        f"[dim]{key:>2}:[/dim] [{COLOR_MAP.get(label[1], 'white')}]{label[0]:<{name_width}}[/{COLOR_MAP.get(label[1], 'white')}]"
+        f"[{COLOR_MAP.get(label[1], 'white')}]{key:>2}:[/] [cyan]{label[0]:<{name_width}}[/cyan]"
         for key, label in choice_labels.items()
     ] + [f"[magenta]{'(global) Global':<{cell_width}}[/magenta]"]
 
-    site_rows = [" ".join(site_entries[i : i + 6]) for i in range(0, len(site_entries), 6)]
+    columns = 4
+    site_rows = [" ".join(site_entries[i : i + columns]) for i in range(0, len(site_entries), columns)]
     for row in site_rows:
         console.print(row)
 
@@ -496,6 +589,7 @@ def show_dependencies(search_functions):
         check_ffmpeg,
         check_flux,
         check_mkvmerge,
+        check_mkvpropedit,
         check_velora,
         check_yt_dlp,
     )
@@ -509,6 +603,7 @@ def show_dependencies(search_functions):
         "flux": check_flux(download=False),
         "dovi_tool": check_dovi_tool(download=False),
         "mkvmerge": check_mkvmerge(download=False),
+        "mkvpropedit": check_mkvpropedit(download=False),
         "Velora": check_velora(download=False),
         "yt-dlp": check_yt_dlp(download=False),
         "deno": check_deno(download=False),
@@ -531,6 +626,23 @@ def show_dependencies(search_functions):
         status = "[green]OK[/]" if device_path else "[red]NO[/]"
         path_display = device_path if device_path else "[red]Not found[/]"
         console.print(f"  {status} [yellow]{device_name}:[/] [white]{path_display}[/]")
+
+
+def _check_cdm_settings(args) -> None:
+    """Apply ``--cdm`` and report broken ``cdm`` settings now, instead of when the keys are first needed (a bad ``--cdm`` stops the run)."""
+    try:
+        context_tracker.cdm_override = parse_cdm_cli(getattr(args, "cdm", None))
+    except ValueError as exc:
+        console.print(f"[red]{exc}")
+        sys.exit(1)
+
+    problems = validate_cdm_settings(context_tracker.cdm_override)
+    cli_problems = [p for p in problems if f"in {CLI_ORIGIN}" in p]
+    for problem in problems:
+        logger.warning(problem)
+        console.print(f"[{'red' if problem in cli_problems else 'yellow'}]{problem}")
+    if cli_problems:
+        sys.exit(1)
 
 
 def main():
@@ -561,11 +673,37 @@ def main():
         parser, site_option_dests = setup_argument_parser(
             search_functions, site_module=site_module, extra_site_modules=extra_site_modules
         )
+        if any(a == "--server" or a.startswith("--server=") for a in argv):
+            from VibraVid.remote.cli import add_remote_site_options
+            add_remote_site_options(parser, argv, prescanned_site)  # --url, --store... of a service that lives on the server
+            
         args = parser.parse_args()
         setup_logger(no_log=getattr(args, "no_log", False))
         context_tracker.hide_manifest_info = getattr(args, "no_manifest_info", False)
 
+        if args.check_update:
+            info = check_for_updates(force=True)
+            if info["error"]:
+                console.print(f"[yellow]Update check unavailable: {info['error']}[/]")
+            elif not info["available"]:
+                console.print(f"[green]VibraVid is up to date ({info['current']}).[/]")
+            else:
+                _show_update_notice(info)
+            return
+
+        # A service's own account check (e.g. -i dazn --check email:password): defined by the site module itself, run and exit before
+        # anything else needs to start (ffmpeg checks, auto-update, interactive menu).
+        check_value = getattr(args, "check", None)
+        if check_value and site_module is not None:
+            check_fn = getattr(site_module, "check_account", None)
+            if callable(check_fn):
+                sys.exit(0 if check_fn(check_value) else 1)
+
+        if not args.skip_update_check and auto_check_enabled() and sys.stdin.isatty() and sys.stdout.isatty() and not getattr(args, "tui", False):
+            _startup_prefetch.start_update_check()
+
         if getattr(args, "tui", False):
+            _startup_prefetch.start_vault_warm()
             from VibraVid.tui.app import main as tui_main
 
             tui_main()
@@ -575,16 +713,14 @@ def main():
             show_dependencies(search_functions)
             return
 
-        if getattr(args, "amazon_music_login", False):
-            from VibraVid.provider.amazon import login as amazon_music_login
+        if getattr(args, "vault_import", None):
+            from VibraVid.utils.vault.importer import run_cli
 
-            amazon_music_login()
-            return
+            sys.exit(run_cli(args.vault_import, getattr(args, "meta_site", None), args.vault_import_all, args.vault_import_dry_run))
 
-        if getattr(args, "amazon_music_logout", False):
-            from VibraVid.provider.amazon import logout as amazon_music_logout
-
-            amazon_music_logout()
+        clear_error = clear_args_error(args)
+        if clear_error:
+            console.print(f"[red]{clear_error}")
             return
 
         if handle_queue_dispatch(args, argv):
@@ -607,9 +743,13 @@ def main():
             logger.error(f"Missing required dependency: {missing_tools}")
             raise SystemExit(1)
 
+        if not (args.binary_update or args.update):
+            maybe_auto_update_binaries()
+
         # Execute pre-run hooks with context from post-download if available, otherwise with empty context
         execute_hooks("pre_run")
-        start_message(False)
+        start_message(False, spacer=False)
+        _startup_prefetch.start_vault_warm()
 
         # Attempt git update but continue even if it fails (e.g., no network, git not available)
         try:
@@ -645,27 +785,38 @@ def main():
         # Propagate CLI download limits to the service flow
         apply_limits(args)
         context_tracker.bypass_vault_cache = getattr(args, "bypass_vault_cache", None)
+        _check_cdm_settings(args)
         context_tracker.http_version = getattr(args, "http_version", None)
         DownloadBarManager.configure(getattr(args, "progress_mode", None), getattr(args, "progress_interval", None))
         context_tracker.skip_decrypt = bool(getattr(args, "skip_decrypt", False))
         context_tracker.no_livemux = bool(getattr(args, "no_livemux", False))
         context_tracker.force_livemux = bool(getattr(args, "force_livemux", False))
+        context_tracker.no_live_decrypt = bool(getattr(args, "no_live_decrypt", False))
         context_tracker.no_concurrent = bool(getattr(args, "no_concurrent", False))
         context_tracker.skip_no_match = bool(getattr(args, "skip_no_match", False))
         context_tracker.log_engine_output = getattr(args, "log_decryptor_output", None)
         context_tracker.anonymize_keys = bool(getattr(args, "abc", False))
         context_tracker.resolve_only = bool(getattr(args, "resolve_only", False))
+        context_tracker.export_file = getattr(args, "export_file", None)
+        context_tracker.export_minimal = bool(getattr(args, "export_minimal", False))
         site_module_name = site_module.__name__.rsplit(".", 1)[-1] if site_module is not None else None
         context_tracker.site_options = build_site_options(args, parser, site_option_dests, site_module_name)
 
-        # ── Direct download (--down / --down-json) — handled before interactive site selection ──
-        down_json_handled, down_json_ok = handle_direct_download_json(args)
-        if down_json_handled:
-            sys.exit(0 if down_json_ok else 1)
+        # ── Direct download (--down / --import) — handled before interactive site selection ──
+        import_handled, import_ok = handle_import(args)
+        if import_handled:
+            sys.exit(0 if import_ok else 1)
 
         down_handled, down_ok = handle_direct_download(args)
         if down_handled:
             sys.exit(0 if down_ok else 1)
+
+        # ── Remote server (--server): resolve there, download here
+        from VibraVid.remote.cli import handle_remote_download
+
+        remote_handled, remote_ok = handle_remote_download(args)
+        if remote_handled:
+            sys.exit(0 if remote_ok else 1)
 
         # If we reach this point, we're in interactive mode (either normal or with -i specified)
         close_console_flag = None
@@ -694,6 +845,10 @@ def main():
         if handle_direct_site_selection(args, input_to_function, module_name_to_function, args.search, selections):
             equivalent_command_builder.log_equivalent_command(args, parser, context_tracker, site_option_dests)
             return
+
+        update_info = _startup_prefetch.collect("update", timeout=1)
+        if update_info is not None:
+            _show_update_notice(update_info)
 
         if not close_console_flag:
             while True:
@@ -735,8 +890,8 @@ def main():
         if log_file_path:
             console.print(f"\n[dim]Log: {log_file_path}[/dim]")
 
-        for track_file_path in get_written_track_files():
-            console.print(f"[dim]Json: {track_file_path}[/dim]")
+        for export_path in get_written_exports():
+            console.print(f"[dim]Exported: {export_path}[/dim]")
 
         logger.info("Script execution completed.")
         execute_hooks("post_run", context=get_last_hook_context("post_download") or get_last_hook_context("post_run"))

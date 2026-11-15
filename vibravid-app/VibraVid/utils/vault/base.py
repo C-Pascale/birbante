@@ -19,6 +19,11 @@ class BaseVault:
     def is_connected(self) -> bool:
         return False
 
+    @property
+    def is_writable(self) -> bool:
+        """True if set_keys actually stores keys; read-only vaults are skipped when keys are written back."""
+        return False
+
     def close(self) -> None:
         """Close the HTTP session, if one was opened."""
         if self.session:
@@ -51,15 +56,21 @@ class BaseVault:
         """No-op by default: not every vault backend has a wrong-key/warning concept."""
         return False
 
-    def _prewarm(self, url: str, session_lock: threading.Lock, label: str) -> None:
-        """Open the TLS connection in a background thread so the first real lookup doesn't pay the handshake."""
+    def replace_key(self, kid: str, new_key: str, old_key: str, license_url: str, pssh: str | None = None) -> bool:
+        """Put *new_key* (proven right) in place of *old_key* (proven wrong). A vault with no replace concept just saves it."""
+        return self.set_keys([f"{kid}:{new_key}"], license_url, pssh) > 0
+
+    def _prewarm(self, url: str, session_lock: threading.Lock, label: str, path: str = "", timeout: float = 10) -> None:
+        """Open the connection in a background thread so the first real lookup doesn't pay the handshake."""
         if not url:
             return
+
+        target = f"{url.rstrip('/')}/{path.lstrip('/')}" if path else url
 
         def _warm():
             try:
                 with session_lock:
-                    self.session.get(url, timeout=10)
+                    self.session.get(target, timeout=timeout)
                 logger.debug(f"{label} vault connection prewarmed")
             except Exception as e:
                 logger.debug(f"{label} vault prewarm skipped (non-fatal): {e}")

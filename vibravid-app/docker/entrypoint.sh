@@ -5,24 +5,30 @@ set -e
 # If PUID or PGID is set and differs from the built-in appuser (1000), remap
 # the user so that files written to host-mounted volumes are owned by the
 # expected uid/gid. This is the standard pattern for rootless NAS containers.
+# -o (non-unique) is needed because the target id often already exists in the image: PGID=100 is the "users" group (Synology's default),
+# and without it groupmod fails, "set -e" aborts the script and the container restarts forever.
 CURRENT_UID=$(id -u appuser)
 CURRENT_GID=$(id -g appuser)
 
 if [ -n "$PUID" ] && [ "$PUID" != "$CURRENT_UID" ]; then
-    usermod -u "$PUID" appuser
+    usermod -o -u "$PUID" appuser
 fi
 
 if [ -n "$PGID" ] && [ "$PGID" != "$CURRENT_GID" ]; then
-    groupmod -g "$PGID" appuser
+    groupmod -o -g "$PGID" appuser
 fi
 
 if [ -n "$PUID" ] || [ -n "$PGID" ]; then
-    chown -R appuser:appuser /app/Video /app/Conf /app/data /app/logs /app/.cache /home/appuser/.local/bin/binary 2>/dev/null || true
+    chown -R appuser:appuser /app/Video /app/Conf /app/data /app/logs /app/.cache /app/tmp /home/appuser/.local/bin/binary 2>/dev/null || true
 fi
 
-# Create a logs cache directory for the appuser to write to, if it doesn't exist.
-mkdir -p /app/.cache/logs
-chown appuser:appuser /app/.cache /app/.cache/logs 2>/dev/null || true
+# Create the logs cache directories (app logs and ARR logs) for the appuser to write to, if they don't exist.
+mkdir -p /app/.cache/logs /app/.cache/arr
+chown appuser:appuser /app/.cache /app/.cache/logs /app/.cache/arr 2>/dev/null || true
+
+# Scratch folder for the downloader's temporary files (VIBRAVID_TEMP_DIR): a fresh named volume is owned by root.
+mkdir -p /app/tmp
+chown appuser:appuser /app/tmp 2>/dev/null || true
 
 # ── 2. First-run Conf seeding ─────────────────────────────────────────────────
 if [ -z "$(ls -A /app/Conf 2>/dev/null)" ]; then
@@ -40,6 +46,7 @@ check_flux()
 
 # ── 2b. Docker socket access (in-app updater) ────────────────────────────────
 if [ -S /var/run/docker.sock ]; then
+    echo "VibraVid: WARNING - /var/run/docker.sock is mounted: this container can control the host's Docker daemon (root-equivalent). Protect the GUI with VIBRAVID_USERNAME/VIBRAVID_PASSWORD."
     SOCK_GID=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || echo "")
     if [ -n "$SOCK_GID" ] && [ "$SOCK_GID" != "0" ]; then
         if ! getent group "$SOCK_GID" >/dev/null 2>&1; then

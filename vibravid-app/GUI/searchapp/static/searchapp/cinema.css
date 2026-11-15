@@ -79,12 +79,13 @@
   color: var(--cn-white); text-decoration: none;
 }
 .cn-wordmark i { font-style: normal; color: var(--cn-hot); }
-.cn-vtag { font-size: 11px; font-weight: 650; color: var(--cn-mute); }
+.cn-vtag { font-size: 14px; font-weight: 650; color: var(--cn-mute); }
 .cn-donate {
   font-size: 11px; font-weight: 750; color: var(--cn-hot); text-decoration: none;
   letter-spacing: .02em;
 }
 .cn-donate:hover { color: var(--cn-white); }
+.cn-top-right .cn-donate { font-size: 14px; }
 
 .cn-menu { display: flex; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; }
 .cn-menu a {
@@ -318,6 +319,23 @@ a.cn-tile:focus-visible { outline: 2px solid var(--cn-gold); outline-offset: 3px
 
 .cn-cap { font-size: 13.5px; font-weight: 650; line-height: 1.3; }
 .cn-sub { font-size: 12px; color: var(--cn-faint); font-weight: 600; }
+
+.cn-language-filter { margin: 18px 0 24px; }
+.cn-language-filter > .cn-tag { display: block; margin-bottom: 9px; }
+.cn-language-filter .cn-seek-hint { margin-top: 9px; font-size: 12px; }
+.cn-audio-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 10px 0; }
+.cn-audio-picker label { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 700; }
+.cn-audio-select { max-width: 240px; color: var(--cn-white); background: #181820; border: 1px solid var(--cn-edge); border-radius: 8px; padding: 7px 9px; }
+.cn-audio-result { flex-basis: 100%; font-size: 11px; color: var(--cn-mute); line-height: 1.4; }
+.cn-audio-result.is-error { color: var(--cn-hot); }
+.cn-audio-dialog { width: min(440px, calc(100vw - 36px)); padding: 24px; border: 1px solid var(--cn-edge); border-radius: 12px; background: var(--cn-deep); color: var(--cn-white); }
+.cn-audio-dialog::backdrop { background: rgba(0,0,0,.7); }
+.cn-audio-dialog h2 { margin: 0 0 12px; font-size: 22px; }
+.cn-audio-dialog .cn-audio-picker { margin-top: 24px; }
+.cn-audio-dialog .cn-audio-picker label { width: 100%; }
+.cn-audio-dialog .cn-audio-select { flex: 1; min-width: 0; max-width: none; }
+.cn-audio-dialog-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 24px; }
+.cn-ep[hidden], .cn-stab[hidden] { display: none; }
 .cn-avail { display: block; font-size: 11px; color: var(--cn-amber); font-weight: 600; margin-top: 2px; }
 
 /* ═══ PAGINE SECONDARIE ═══════════════════════════════════════════════════ */
@@ -457,6 +475,10 @@ a.cn-tile:focus-visible { outline: 2px solid var(--cn-gold); outline-offset: 3px
   min-height: 1.2em;
 }
 
+.cn-extra-line { margin-top: 4px; }
+.cn-extra-line.is-ok b:last-child { color: var(--cn-go); }
+.cn-extra-line.is-missing b:last-child { color: var(--cn-amber); }
+
 .cn-opt.is-toggle {
   display: inline-flex; align-items: center; gap: 8px; border-radius: var(--cn-radius-sm);
   background: none; color: var(--cn-mute);
@@ -535,9 +557,18 @@ a.cn-tile:focus-visible { outline: 2px solid var(--cn-gold); outline-offset: 3px
 @keyframes cn-flash { 0%, 100% { opacity: 1; } 40% { opacity: .45; } }
 
 /* ═══ TAB DELLE STAGIONI═══════════ */
+.cn-ssel-nav { display: flex; align-items: center; gap: 8px; padding-bottom: 18px; }
+.cn-ssel-arrow {
+  flex: 0 0 40px; height: 44px; display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; border: 1px solid var(--cn-edge); border-radius: var(--cn-radius-sm);
+  background: var(--cn-surf); color: var(--cn-white); cursor: pointer;
+}
+.cn-ssel-arrow:hover:not(:disabled) { background: var(--cn-surf-2); }
+.cn-ssel-arrow:focus-visible { outline: 2px solid var(--cn-gold); outline-offset: 2px; }
+.cn-ssel-arrow:disabled { opacity: .3; cursor: default; }
 .cn-ssel {
-  display: flex; gap: 10px; overflow-x: auto;
-  padding: 4px 4px 22px; scroll-snap-type: x proximity; scrollbar-width: none;
+  display: flex; flex: 1; min-width: 0; gap: 10px; overflow-x: auto;
+  padding: 4px; scroll-snap-type: x proximity; scrollbar-width: none;
   mask-image: linear-gradient(90deg, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
   -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
 }
@@ -779,3 +810,24 @@ a.cn-tile:focus-visible { outline: 2px solid var(--cn-gold); outline-offset: 3px
 .cn-season-hd button { min-height:38px; display:inline-flex; align-items:center; justify-content:center; }
 .cn-watch-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 520px; }
 .cn-watch-settings .cn-quality-result { flex-basis: 100%; font-size: 12px; }
+
+.cn-manual-choice { display:flex; align-items:center; gap:8px; font-size:12px; line-height:1.4; }
+.cn-manual-choice input { flex:0 0 auto; }
+.cn-pick { overflow-y:auto; }
+.cn-manual-section { padding:15px; margin:16px 0; border:1px solid var(--cn-edge); border-radius:9px; }
+.cn-manual-request { padding:14px; margin:12px 0; border:1px solid var(--cn-edge); border-radius:8px; background:var(--cn-surf); }
+.cn-manual-tracks-list { display:grid; gap:9px; margin:12px 0; }
+.cn-manual-track-row { display:flex; align-items:center; gap:10px; font-size:13px; }
+.cn-manual-track-row input { flex:0 0 auto; }
+.cn-manual-track-note { font-size:12px; color:var(--cn-mute); }
+
+/* Selected manifest metadata for active downloads and completed history. */
+.cn-selected-tracks { display:flex; flex-wrap:wrap; gap:5px; margin-top:7px; }
+.cn-track-spec { display:inline-block; max-width:100%; overflow:hidden; text-overflow:ellipsis;
+  white-space:nowrap; padding:4px 7px; border:1px solid var(--cn-edge);
+  border-radius:6px; background:var(--cn-surf); color:var(--cn-mute); font-size:11px; }
+.cn-track-spec b { color:var(--cn-white); font-weight:650; }
+.cn-facts .cn-selected-tracks { flex-basis:100%; }
+
+/* GUI language selector (header + login page) */
+.cn-lang { background: var(--cn-surf); color: var(--cn-white); border: 1px solid rgba(255,255,255,.18); border-radius: 8px; padding: 5px 8px; font: inherit; font-size: 12px; cursor: pointer; }

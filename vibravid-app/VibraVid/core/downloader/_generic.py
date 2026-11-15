@@ -4,7 +4,9 @@ import copy
 import logging
 import os
 import re
+import signal
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,22 +14,25 @@ from rich.console import Console
 
 from VibraVid.core.decryptor.keys_manager import KeysManager
 from VibraVid.core.downloader.util._drm_probe import PROBE_BYTES_FAST, DRMProbe
+from VibraVid.core.downloader.util.live_switches import any_selected_encrypted, live_decrypt_allowed, live_mux_allowed
 from VibraVid.core.drm.manager import DRMManager
 from VibraVid.core.drm.system import DRMType, normalize_kid
 from VibraVid.core.muxing import probe_media_file
+from VibraVid.core.muxing.helper.font_embed import collect_font_attachments, ffmpeg_attach_args, mkv_subtitle_codec_args
 from VibraVid.core.muxing.helper.sub.convert import convert_subtitle
 from VibraVid.core.muxing.helper.sub.disposition import (
     SubtitleDispositionInfo,
     build_subtitle_disposition_args,
     get_configured_disposition_language,
 )
-from VibraVid.core.muxing.helper.video.ts import is_mpegts_file
-from VibraVid.core.muxing.streaming_mux import ChunkRelay, StreamingMuxFeeder
+from VibraVid.core.muxing.helper.video.ts import audio_editlist_args, is_mpegts_file
+from VibraVid.core.muxing.streaming_mux import ChunkRelay, NamedPipeMuxer, StreamingMuxFeeder
 from VibraVid.core.ui.bar_manager import DownloadBarManager
+from VibraVid.core.ui.manual_tracks import manual_track_broker
 from VibraVid.core.ui.tracker import context_tracker, download_tracker
 from VibraVid.core.ui.ui import build_table
 from VibraVid.core.utils.codec import DV_CODEC_PREFIXES
-from VibraVid.core.utils.language import language_variants, resolve_iso639_2, resolve_language_display_name
+from VibraVid.core.utils.language import language_variants, track_title_and_iso_lang
 from VibraVid.core.utils.selector import (
     FilterSpec,
     StreamSelector,
@@ -41,7 +46,9 @@ from VibraVid.core.utils.selector import (
     _subtitle_matches_request,
     _subtitle_pref_score,
     _subtitle_variant_key,
+    configured_mux_dtsx,
 )
+from VibraVid.core.utils.track_order import effective_select_filter, order_tracks
 from VibraVid.core.velora.downloader import MediaDownloader
 from VibraVid.core.velora.util._stream_helpers import join_interruptible
 from VibraVid.core.velora.util.formatting import (
@@ -64,6 +71,9 @@ EXTENSION_OUTPUT = config_manager.config.get("PROCESS", "extension")
 _MEDIA_TYPES = ("video", "audio", "subtitle")
 _DIRECT_MEDIA_EXTS = (".mp4", ".m4v", ".m4a", ".mp3", ".aac", ".wav")
 _LIVEMUX_WAIT_SECONDS = 1800.0
+_INTERRUPT_WINDOW_SECONDS = 10.0
+_GRACEFUL_JOIN_SECONDS = 15.0
+_GRACEFUL_MUX_WAIT_SECONDS = 60.0
 
 
 def _track_signature(s) -> tuple:
@@ -148,7 +158,7 @@ class Generic_Downloader(BaseDownloader):
             - max_time: cap downloaded duration, e.g. "01:00:00" or seconds.
             - cookies: default cookies applied to sources without their own.
             - custom_filters: optional {"video","audio","subtitle"} selector
-              overrides; otherwise the values from config.json are used.
+              overrides; otherwise the values from config are used.
             - chapters: Chapter markers to inject into the muxed output, e.g. [{"name": str, "seconds": int}]. Default: context_tracker.chapters.
             - poster_url: Poster/still image URL to embed in the muxed output. Default: context_tracker.poster_url.
         """
@@ -163,7 +173,6 @@ class Generic_Downloader(BaseDownloader):
         self.chapters = chapters if chapters is not None else context_tracker.chapters
         self.poster_url = context_tracker.poster_url or poster_url or context_tracker.fallback_poster_url
         context_tracker.poster_url = self.poster_url
-        context_tracker.poster_url = self.poster_url
         self._active: list[tuple[MediaDownloader, dict[str, Any]]] = []
         self._dv_stream = None
         self._no_match = False
@@ -172,8 +181,147 @@ class Generic_Downloader(BaseDownloader):
         self._track_done_events: dict[str, threading.Event] = {}
         self._track_results: dict[str, str | None] = {}
         self._direct_streaming_mux_result: str | None = None
+        self._pipe_mux_result: str | None = None
+
+        # Ctrl+C state
+        self._graceful_stop = threading.Event()
+        self._force_quit = threading.Event()
+        self._interrupt_lock = threading.Lock()
+        self._interrupt_count = 0
+        self._interrupt_handled = 0
+        self._last_interrupt_time = 0.0
+        self._prev_sigint = None
+        self._prev_sigbreak = None
+        self._interrupt_installed = False
+        self._active_pipe_muxer: NamedPipeMuxer | None = None
+        self._active_direct_relay: ChunkRelay | None = None
+
         logger.info(f"Initialized GENERIC_Downloader with {len(self.sources)} source(s), max_segments={self.max_segments}")
         super().__init__(output_path, "_generic_temp")
+
+    def _install_interrupt_handler(self) -> None:
+        """Catch SIGINT/SIGBREAK in the main thread so the 1st Ctrl+C always prints feedback and stops gracefully."""
+        self._graceful_stop.clear()
+        self._force_quit.clear()
+        with self._interrupt_lock:
+            self._interrupt_count = 0
+            self._interrupt_handled = 0
+            self._last_interrupt_time = 0.0
+        try:
+            if threading.current_thread() is not threading.main_thread():
+                return
+            self._prev_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, self._on_signal)
+            if os.name == "nt" and hasattr(signal, "SIGBREAK"):
+                try:
+                    self._prev_sigbreak = signal.getsignal(signal.SIGBREAK)
+                    signal.signal(signal.SIGBREAK, self._on_signal)
+                except Exception:
+                    self._prev_sigbreak = None
+            self._interrupt_installed = True
+        except Exception as exc:
+            logger.debug(f"Could not install interrupt handler (non-fatal): {exc}")
+
+    def _restore_interrupt_handler(self) -> None:
+        if not self._interrupt_installed:
+            return
+        try:
+            if self._prev_sigint is not None:
+                signal.signal(signal.SIGINT, self._prev_sigint)
+            if self._prev_sigbreak is not None and os.name == "nt" and hasattr(signal, "SIGBREAK"):
+                signal.signal(signal.SIGBREAK, self._prev_sigbreak)
+        except Exception:
+            pass
+        finally:
+            self._interrupt_installed = False
+
+    def _on_signal(self, signum, frame) -> None:
+        """Flags-only: never block, print, or touch pipe handles here."""
+        now = time.monotonic()
+        with self._interrupt_lock:
+            if now - self._last_interrupt_time > _INTERRUPT_WINDOW_SECONDS:
+                self._interrupt_count = 0
+            self._interrupt_count += 1
+            self._last_interrupt_time = now
+            count = self._interrupt_count
+
+        # Event.set() is the only operation here: lock-free and safe.
+        self._graceful_stop.set()
+        if count >= 2:
+            self._force_quit.set()
+            # Back to default so any further press kills the process immediately.
+            try:
+                signal.signal(signum, signal.SIG_DFL)
+            except Exception:
+                pass
+            self._interrupt_installed = False
+
+    @staticmethod
+    def _announce(text: str, bar_manager=None) -> None:
+        """Show an interrupt notice above the progress bars when Live is active, else plain print."""
+        if bar_manager is not None:
+            try:
+                bar_manager.set_status_text(text)
+                return
+            except Exception:
+                pass
+        console.print(f"\n{text}\n")
+
+    def _drain_interrupt_flags(self, bar_manager=None) -> None:
+        """Run the stop/abort side effects for pressed Ctrl+C, once per press, in normal (non-signal) context."""
+        with self._interrupt_lock:
+            count = self._interrupt_count
+            handled = getattr(self, "_interrupt_handled", 0)
+            if count <= handled:
+                return
+            self._interrupt_handled = count
+
+        if count <= 1:
+            self._announce("[yellow]Ctrl+C pressed: finishing the current segment and merging what was downloaded... (press again within 10s to kill everything)", bar_manager)
+            logger.warning("Interrupt 1/2 — graceful stop, merging partials")
+            self._stop_all()
+            if self._active_pipe_muxer is not None:
+                try:
+                    self._active_pipe_muxer.abort()
+                except Exception:
+                    pass
+            if self._active_direct_relay is not None:
+                try:
+                    self._active_direct_relay.close()
+                except Exception:
+                    pass
+        else:
+            self._announce("[red]Ctrl+C pressed again: force kill, skipping merge.", bar_manager)
+            logger.warning("Interrupt 2/2 — force quit, skipping merge")
+            self._abort_all()
+
+    def _abort_all(self) -> None:
+        """Hard stop: like _stop_all but also flags every MediaDownloader to skip its merge pass."""
+        if self.download_id:
+            download_tracker.request_stop(self.download_id)
+        for md, _ in self._active:
+            try:
+                md._stop_event.set()
+            except Exception:
+                pass
+            try:
+                md._abort_event.set()
+            except Exception:
+                pass
+            try:
+                md._cancel_all_loops()
+            except Exception:
+                pass
+        if self._active_pipe_muxer is not None:
+            try:
+                self._active_pipe_muxer.abort()
+            except Exception:
+                pass
+        if self._active_direct_relay is not None:
+            try:
+                self._active_direct_relay.close()
+            except Exception:
+                pass
 
     def _fetch_manifest_content(self, url: str, headers: dict[str, str]) -> str | None:
         """Fetch raw manifest text (needed only when a source forces a protocol, because the type auto-detection keys off the URL extension)."""
@@ -228,7 +376,12 @@ class Generic_Downloader(BaseDownloader):
             )
 
             md.custom_filters = {"dv_auto": False}
-            md.parse_stream(show_table=False)
+            previous_defer = context_tracker.defer_manual_tracks
+            context_tracker.defer_manual_tracks = True
+            try:
+                md.parse_stream(show_table=False)
+            finally:
+                context_tracker.defer_manual_tracks = previous_defer
             for s in md.streams:
                 s._src_label = label
                 _normalize_lang(s)
@@ -334,6 +487,7 @@ class Generic_Downloader(BaseDownloader):
         kind = role.split(":")[0]
         ext = os.path.splitext(url.split("?")[0])[1] or ".mp4"
         out_path = os.path.join(entry["out_dir"], f"{self.filename_base}{ext}")
+        logger.info(f"Direct source '{label}' ({kind}) download starting -> {url}")
 
         try:
             path, need_stop, error = MP4_Downloader(
@@ -380,14 +534,18 @@ class Generic_Downloader(BaseDownloader):
 
     def _streaming_mux_direct_eligible(self) -> dict[str, Any] | None:
         """Return the eligible video entry for the direct-mp4 streaming-mux fast path, or None."""
-        if not context_tracker.force_livemux or context_tracker.no_livemux:
+        if not live_mux_allowed()[0]:
             return None
+        
         if config_manager.config.get("PROCESS", "engine", default="ffmpeg").lower() != "ffmpeg":
             return None
+        
         if not str(self.output_path).lower().endswith(".mkv"):
             return None
+        
         if self._dv_stream is not None or self._active:
             return None  # manifest-based DV companion or any manifest track present -- stay on the safe post-download path
+        
         try:
             if not get_ffmpeg_path():
                 return None
@@ -476,11 +634,8 @@ class Generic_Downloader(BaseDownloader):
         ffmpeg_path = get_ffmpeg_path()
         output_path = os_manager.get_sanitize_path(self.output_path)
 
-        audio_paths: list[str] = []
-        audio_langs: list[str] = []
-        subtitle_paths: list[str] = []
-        subtitle_infos: list[SubtitleDispositionInfo] = []
-        subtitle_langs: list[str] = []
+        audio_items: list[tuple[dict[str, Any], str]] = []
+        subtitle_items: list[tuple[dict[str, Any], str, SubtitleDispositionInfo]] = []
 
         force_subtitle = config_manager.config.get("PROCESS", "force_subtitle")
         for entry in sibling_entries:
@@ -492,27 +647,39 @@ class Generic_Downloader(BaseDownloader):
             lang = result.get("language") or "und"
 
             if kind in ("audio", "aud"):
-                audio_paths.append(path)
-                audio_langs.append(lang)
+                audio_items.append(({"language": lang}, path))
             elif kind in ("subtitle", "sub"):
                 converted = convert_subtitle(path, force_subtitle)
                 if not converted:
                     logger.warning(f"streaming_mux: subtitle conversion failed for '{entry['label']}' -- dropping this track from the fast-path mux")
                     continue
-                subtitle_paths.append(converted)
                 tag = (source.get("tag") or role.partition(":")[2]).strip().lower()
-                subtitle_infos.append(SubtitleDispositionInfo(language=lang, forced=tag == "forced"))
-                subtitle_langs.append(lang)
+                info = SubtitleDispositionInfo(language=lang, forced=tag == "forced")
+                subtitle_items.append(({"language": lang, "forced": info.is_forced}, converted, info))
+
+        audio_items = order_tracks(audio_items, "audio", effective_select_filter("audio", self.custom_filters), track_of=lambda item: item[0])
+        subtitle_items = order_tracks(subtitle_items, "subtitle", effective_select_filter("subtitle", self.custom_filters), track_of=lambda item: item[0])
+        audio_tracks = [track for track, _ in audio_items]
+        audio_paths = [path for _, path in audio_items]
+        subtitle_tracks = [track for track, _, _ in subtitle_items]
+        subtitle_paths = [path for _, path, _ in subtitle_items]
+        subtitle_infos = [info for _, _, info in subtitle_items]
 
         cmd = [ffmpeg_path, "-y", "-f", "mp4", "-i", "-"]
         for p in audio_paths:
             if is_mpegts_file(p):
                 cmd += ["-f", "mpegts"]
+            else:
+                cmd += audio_editlist_args(p)
+            
             cmd += ["-i", p]
         for p in subtitle_paths:
             cmd += ["-i", p]
 
         cmd += ["-map", "0:v:0"]
+        if not audio_paths:
+            cmd += ["-map", "0:a?"]
+        
         video_codecs = str(video_entry["source"].get("codecs") or "").lower()
         if any(p in video_codecs for p in ("hev", "hvc", "dvh", "dvhe")):
             cmd += ["-tag:v", "hvc1"]
@@ -523,17 +690,15 @@ class Generic_Downloader(BaseDownloader):
         for i in range(len(subtitle_paths)):
             cmd += ["-map", f"{sub_input_base + i}:s"]
 
-        for i, lang in enumerate(audio_langs):
-            iso_lang = resolve_iso639_2(lang)
-            title = resolve_language_display_name(lang)
+        for i, track in enumerate(audio_tracks):
+            title, iso_lang = track_title_and_iso_lang(track)
             cmd += [f"-metadata:s:a:{i}", f"title={title}"]
             cmd += [f"-metadata:s:a:{i}", f"language={iso_lang}"]
             cmd += [f"-metadata:s:a:{i}", f"handler_name={title}"]
             cmd += [f"-disposition:a:{i}", "default" if i == 0 else "0"]
 
-        for i, lang in enumerate(subtitle_langs):
-            iso_lang = resolve_iso639_2(lang)
-            title = resolve_language_display_name(lang)
+        for i, track in enumerate(subtitle_tracks):
+            title, iso_lang = track_title_and_iso_lang(track)
             cmd += [f"-metadata:s:s:{i}", f"title={title}"]
             cmd += [f"-metadata:s:s:{i}", f"language={iso_lang}"]
             cmd += [f"-metadata:s:s:{i}", f"handler_name={title}"]
@@ -542,7 +707,8 @@ class Generic_Downloader(BaseDownloader):
 
         cmd += ["-c", "copy"]
         if subtitle_paths:
-            cmd += ["-c:s", "srt"]
+            cmd += mkv_subtitle_codec_args(subtitle_paths)
+            cmd += ffmpeg_attach_args(collect_font_attachments(subtitle_paths, output_path))
         cmd += [output_path]
 
         return cmd, output_path
@@ -560,8 +726,9 @@ class Generic_Downloader(BaseDownloader):
         relay, mux_thread = (
             self._launch_streaming_mux_direct(video_entry) if video_entry is not None else (None, None)
         )
+        self._active_direct_relay = relay
 
-        stop_event = threading.Event()
+        stop_event = self._graceful_stop
         results: dict[int, tuple[bool, bool]] = {}
 
         def _run(i: int, entry: dict[str, Any], bm: DownloadBarManager) -> None:
@@ -580,20 +747,30 @@ class Generic_Downloader(BaseDownloader):
                     t.start()
 
                 join_interruptible(threads, stop_event)
+                self._drain_interrupt_flags(bm)
                 bm.finish_all_tasks()
         except KeyboardInterrupt:
+            console.print("\n[yellow]Ctrl+C pressed: finishing the current segment and merging what was downloaded... (press again within 10s to kill everything)\n")
             logger.warning("KeyboardInterrupt — stopping all direct-media sources")
-            stop_event.set()
+            self._stop_all()
             if relay is not None:
                 relay.close()
-            join_interruptible(threads, threading.Event(), hard_timeout=15.0)
+
+            join_interruptible(threads, threading.Event(), hard_timeout=_GRACEFUL_JOIN_SECONDS)
+            if self._force_quit.is_set():
+                return False
+            return True
+        finally:
+            self._active_direct_relay = None
+
+        if self._force_quit.is_set():
             return False
 
         if mux_thread is not None:
-            # All direct sources are done, so the mux worker's own waits resolve almost
-            # immediately from here -- this just waits for it to finish writing the
-            # muxed file (or aborting) before _collect_status()/_merge_files() run.
-            mux_thread.join(timeout=_LIVEMUX_WAIT_SECONDS)
+            if self._graceful_stop.is_set():
+                mux_thread.join(timeout=_GRACEFUL_MUX_WAIT_SECONDS)
+            else:
+                mux_thread.join(timeout=_LIVEMUX_WAIT_SECONDS)
 
         if any(need_stop for _ok, need_stop in results.values()):
             return False
@@ -629,6 +806,7 @@ class Generic_Downloader(BaseDownloader):
         role_streams: list = []
         auto_parsed: list[tuple[MediaDownloader, dict[str, Any]]] = []
         strict = bool(context_tracker.skip_no_match)
+        keep_dv = self._dv_companion_possible(video_filter)
 
         for md, src in parsed:
             role = str(src.get("role") or src.get("type") or "").strip().lower()
@@ -697,7 +875,7 @@ class Generic_Downloader(BaseDownloader):
             for s in md.streams:
                 if id(s) in picked_ids:
                     s._role_claimed = True
-                elif expected_type and getattr(s, "type", "") == expected_type and not _is_dv(s):
+                elif expected_type and getattr(s, "type", "") == expected_type and not (keep_dv and _is_dv(s)):
                     s._role_claimed = True
 
             lang = src.get("language") or src.get("lang")
@@ -917,7 +1095,7 @@ class Generic_Downloader(BaseDownloader):
     def _select(self, parsed: list[tuple[MediaDownloader, dict[str, Any]]]) -> list:
         f = self.custom_filters
         v = f.get("video") or config_manager.config.get("DOWNLOAD", "select_video")
-        a = f.get("audio") or config_manager.config.get("DOWNLOAD", "select_audio")
+        a = effective_select_filter("audio", f)
         sub = f.get("subtitle") or config_manager.config.get("DOWNLOAD", "select_subtitle")
 
         # Sources with an explicit role bypass attribute-based dedup/selection,
@@ -929,6 +1107,7 @@ class Generic_Downloader(BaseDownloader):
         # excluded from the pool too, so it can't be auto-picked as a
         # competing/duplicate second audio (or video, or subtitle) track.
         claimed_types = {getattr(s, "type", "") for s in role_streams}
+        keep_dv = self._dv_companion_possible(v)
 
         # Merge + dedup (keep first occurrence in source order).
         pool: list = []
@@ -937,7 +1116,7 @@ class Generic_Downloader(BaseDownloader):
             for s in md.streams:
                 if getattr(s, "is_external", False) or getattr(s, "_role_claimed", False):
                     continue
-                if getattr(s, "type", "") in claimed_types and not _is_dv(s):
+                if getattr(s, "type", "") in claimed_types and not (keep_dv and _is_dv(s)):
                     continue
                 sig = _track_signature(s)
                 if sig in seen:
@@ -959,15 +1138,37 @@ class Generic_Downloader(BaseDownloader):
         selector = self._build_selector(v, a, sub)
         selector.apply(pool)
         self._no_match = selector.no_match
+        manual = context_tracker.is_gui and context_tracker.manual_tracks
+        if manual:
+            selection_id = context_tracker.download_id
+            download_tracker.update_status(selection_id, "Waiting for track selection")
+            manual_track_broker.choose(
+                selection_id,
+                role_streams + pool,
+                cancelled=lambda: download_tracker.is_stopped(selection_id),
+                on_wait=context_tracker.manual_track_on_wait,
+                on_confirm=context_tracker.manual_track_on_confirm,
+            )
+            self._no_match = False
+            download_tracker.update_status(selection_id, "Preparing selected tracks")
+
+        from VibraVid.core.utils.audio_selection import enforce_audio_selection
+        enforce_audio_selection(role_streams + pool)
 
         # If a DV companion was selected (select_video="hybrid" or CODEC.dv_auto),
         # keep a reference to it for special handling in the download/muxing phases.
-        self._dv_stream = next((s for s in pool if getattr(s, "dv_companion", False)), None)
+        self._dv_stream = None if manual else next((s for s in pool if getattr(s, "dv_companion", False)), None)
         if self._dv_stream is not None:
             self._dv_stream.selected = True
             logger.info(f"hybrid: companion selected -> {self._dv_stream}")
 
-        return role_streams + [s for s in pool if s.selected]
+        return [s for s in role_streams if s.selected] + [s for s in pool if s.selected]
+
+    def _dv_companion_possible(self, video_filter: str) -> bool:
+        """True when a Dolby Vision stream may still be needed as RPU companion: ``select_video="hybrid"`` or ``CODEC.dv_auto`` (a per-run override wins)."""
+        if str(video_filter or "").strip().lower() == "hybrid":
+            return True
+        return bool(self.custom_filters.get("dv_auto", config_manager.config.get_bool("CODEC", "dv_auto")))
 
     def _build_selector(self, video: str, audio: str, subtitle: str) -> StreamSelector:
         f = self.custom_filters
@@ -983,9 +1184,10 @@ class Generic_Downloader(BaseDownloader):
             minimum_video_height=int(f.get("minimum_video_height") or 0),
             strict_no_match=context_tracker.skip_no_match,
             dv_auto=bool(f.get("dv_auto", config_manager.config.get_bool("CODEC", "dv_auto"))),
-            mux_dtsx=bool(f.get("mux_dtsx", config_manager.config.get_bool("CODEC", "mux_dtsx"))),
+            mux_dtsx=bool(f.get("mux_dtsx", configured_mux_dtsx())),
             drop_clear_av=bool(f.get("drop_clear_av")),
             dv_top_tier_tolerance=f.get("dv_top_tier_tolerance"),
+            codec_priority=f.get("codec_priority"),
         )
 
     def _setup_dv_companion(self) -> None:
@@ -1052,6 +1254,15 @@ class Generic_Downloader(BaseDownloader):
         covered_kids = {kid for kid, _ in norm_keys}
         resolved_keys = [f"{kid}:{key}" for kid, key in norm_keys if kid in pssh_by_kid]
 
+        # Save any manual keys to the vaults, so they can be reused in future runs.
+        for kid, key in norm_keys:
+            if kid not in pssh_by_kid:
+                continue
+            try:
+                mgr._store_keys([f"{kid}:{key}"], drm_type or "mp4", "generic", pssh_by_kid[kid] or widevine_pssh, source=None)
+            except Exception as exc:
+                logger.debug(f"Could not save the manual key for KID {kid} to the vaults (non-fatal): {exc}")
+
         vault_tagged_keys: list[str] = []
         vault_source_name: str | None = None
         for kid, kid_pssh in pssh_by_kid.items():
@@ -1088,16 +1299,256 @@ class Generic_Downloader(BaseDownloader):
             required_kids=set(pssh_by_kid.keys()),
         )
 
+    def _gui_cancel_error(self) -> str | None:
+        """``"Stopped by user"`` when the GUI stop button aborted this download, else None.
+
+        Missing data must never report Done in the GUI, while the CLI keeps
+        merging partials on graceful Ctrl+C.
+        """
+        if context_tracker.is_gui and self.download_id and download_tracker.is_stopped(self.download_id):
+            return "Stopped by user"
+        return None
+
+    def _generic_failed_segments(self) -> int:
+        """Number of segments that failed to download across manifest sources (GUI only, else 0)."""
+        if not context_tracker.is_gui:
+            return 0
+        total = 0
+        for md, _ in self._active:
+            try:
+                total += sum(len(failed) for _, failed in (md._failed_segments or []))
+            except Exception:
+                continue
+        return total
+
     def _stop_all(self) -> None:
+        self._graceful_stop.set()
         if self.download_id:
             download_tracker.request_stop(self.download_id)
         for md, _ in self._active:
-            md._stop_event.set()
-            md._cancel_all_loops()
+            try:
+                md._stop_event.set()
+            except Exception:
+                pass
+            try:
+                md._cancel_all_loops()
+            except Exception:
+                pass
+
+    def _manifest_streaming_mux_eligible(self) -> bool:
+        """True if conditions are met to attempt multi-manifest named-pipe live mux."""
+        if not live_mux_allowed(encrypted_tracks=any_selected_encrypted(s for md, _ in self._active for s in md.streams))[0]:
+            return False
+        
+        if config_manager.config.get("PROCESS", "engine", default="ffmpeg").lower() != "ffmpeg":
+            return False
+        
+        if not str(self.output_path).lower().endswith(".mkv"):
+            return False
+        
+        if len(self._active) < 2 or self._direct_sources or self._dv_stream is not None:
+            return False
+        
+        try:
+            if not get_ffmpeg_path():
+                return False
+        except Exception:
+            return False
+        
+        has_video_manifest = False
+        has_audio_manifest = False
+        for md, _ in self._active:
+            sel = [s for s in md.streams if s.selected and not s.is_external and s.type in _MEDIA_TYPES]
+            if not sel:
+                return False
+            
+            sel_types = {s.type for s in sel}
+            if "video" in sel_types and "audio" in sel_types:
+                # Manifest carries both — belongs to the single-manifest path, not pipes.
+                return False
+            
+            if "video" in sel_types:
+                has_video_manifest = True
+
+            if "audio" in sel_types:
+                has_audio_manifest = True
+
+        return has_video_manifest and has_audio_manifest
+
+    def _launch_streaming_mux_manifest(self) -> "NamedPipeMuxer | None":
+        """Set up a NamedPipeMuxer for all active manifest sources and wire each MediaDownloader.
+
+        Returns the started muxer, or None if setup failed (caller falls back to normal mux).
+        """
+        try:
+            return self._launch_streaming_mux_manifest_inner()
+        except Exception as exc:
+            logger.warning(f"streaming_mux[pipes]: setup error ({exc!r}) — falling back to normal mux", exc_info=True)
+            return None
+
+    @staticmethod
+    def _wait_track_or_abort(md, task_key: str, timeout: float) -> bool:
+        """Wait for a track-done event in short slices so a muxer abort (Ctrl+C) wakes us promptly."""
+        import time as _time
+
+        deadline = _time.monotonic() + max(0.0, timeout)
+        event = md._track_done_event(task_key)
+        while not event.is_set():
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                return False
+            event.wait(timeout=min(0.5, remaining))
+        return True
+
+    def _start_pipe_ffmpeg_when_audio_ready(self, muxer: "NamedPipeMuxer") -> None:
+        def _aborted() -> bool:
+            return bool(getattr(muxer, "_failed", None) is not None and muxer._failed.is_set())
+
+        audio_paths: list[str] = []
+        for md, task_key in muxer.audio_watch:  # type: ignore[attr-defined]
+            if _aborted():
+                return
+            if not self._wait_track_or_abort(md, task_key, 1800.0) or _aborted():
+                logger.warning(f"streaming_mux[pipes]: audio {task_key!r} timed out — falling back to normal mux")
+                muxer.abort()
+                return
+
+            path = md._get_track_result(task_key)
+            if path is None:
+                logger.warning(f"streaming_mux[pipes]: audio {task_key!r} failed — falling back to normal mux")
+                muxer.abort()
+                return
+
+            audio_paths.append(str(path))
+        sub_paths: list[tuple[int, str]] = []
+        for idx, (md, task_key) in enumerate(muxer.sub_watch):  # type: ignore[attr-defined]
+            if _aborted():
+                return
+            if not self._wait_track_or_abort(md, task_key, 1800.0) or _aborted():
+                logger.warning(f"streaming_mux[pipes]: subtitle {task_key!r} timed out — leaving it out of live mux")
+                continue
+
+            path = md._get_track_result(task_key)
+            if path is None:
+                logger.warning(f"streaming_mux[pipes]: subtitle {task_key!r} failed — leaving it out of live mux")
+                continue
+
+            sub_paths.append((idx, str(path)))
+        muxer.start_ffmpeg(muxer.build_cmd(audio_paths, sub_paths))  # type: ignore[attr-defined]
+
+    def _launch_streaming_mux_manifest_inner(self) -> "NamedPipeMuxer | None":
+        ffmpeg_path = get_ffmpeg_path()
+        output_path = os_manager.get_sanitize_path(self.output_path)
+
+        # Only the video is piped. Audio is small and finishes downloading to disk
+        # quickly; ffmpeg reads it as a plain file, so it never competes with the
+        # video pipe for reads (multiple pipe inputs deadlock on Windows).
+        video_md: MediaDownloader | None = None
+        video_stream = None
+        audio_entries: list[tuple[MediaDownloader, object]] = []
+        sub_entries: list[tuple[MediaDownloader, object]] = []
+
+        for md, _ in self._active:
+            for s in md.streams:
+                if not s.selected or getattr(s, "is_external", False):
+                    continue
+                if s.type == "video" and video_stream is None:
+                    video_md, video_stream = md, s
+                elif s.type == "audio":
+                    audio_entries.append((md, s))
+                elif s.type == "subtitle":
+                    sub_entries.append((md, s))
+
+        if video_stream is None or video_md is None or not audio_entries:
+            logger.info("streaming_mux[pipes]: no clear video+audio split — skipping")
+            return None
+
+        audio_entries = order_tracks(audio_entries, "audio", effective_select_filter("audio", self.custom_filters), track_of=lambda entry: entry[1])
+        sub_entries = order_tracks(sub_entries, "subtitle", effective_select_filter("subtitle", self.custom_filters), track_of=lambda entry: entry[1])
+
+        muxer = NamedPipeMuxer(n_pipes=1)
+        video_pipe = muxer.pipe_paths[0]
+        video_md.enable_relay_mux(muxer.get_writer(0))  # type: ignore[arg-type]
+
+        audio_watch: list[tuple[MediaDownloader, str]] = [
+            (md, md._stream_task_key(s)) for md, s in audio_entries
+        ]
+        sub_watch: list[tuple[MediaDownloader, str]] = [
+            (md, md._stream_task_key(s)) for md, s in sub_entries
+        ]
+        audio_meta = [s for _, s in audio_entries]
+        sub_meta = [s for _, s in sub_entries]
+        video_codecs = (getattr(video_stream, "codecs", "") or "").lower()
+
+        def _lang_meta(kind: str, idx: int, s_t) -> list[str]:
+            title, iso = track_title_and_iso_lang(s_t)
+            return [
+                f"-metadata:s:{kind}:{idx}", f"title={title}",
+                f"-metadata:s:{kind}:{idx}", f"language={iso}",
+                f"-metadata:s:{kind}:{idx}", f"handler_name={title}",
+            ]
+
+        def _build_cmd(audio_paths: list[str], sub_paths: list[tuple[int, str]]) -> list[str]:
+            cmd = [ffmpeg_path, "-y", "-f", "mp4", "-i", video_pipe]
+            for p in audio_paths:
+                cmd += audio_editlist_args(p) + ["-i", p]
+            
+            for _, p in sub_paths:
+                cmd += ["-i", p]
+
+            cmd += ["-map", "0:v:0"]
+            if not audio_paths:
+                cmd += ["-map", "0:a?"]
+            
+            for j in range(len(audio_paths)):
+                cmd += ["-map", f"{j + 1}:a"]
+
+            for k in range(len(sub_paths)):
+                cmd += ["-map", f"{len(audio_paths) + k + 1}:s"]
+
+            if any(p in video_codecs for p in ("hev", "hvc", "dvh", "dvhe")):
+                cmd += ["-tag:v", "hvc1"]
+
+            for j, s_a in enumerate(audio_meta[: len(audio_paths)]):
+                cmd += _lang_meta("a", j, s_a)
+                cmd += [f"-disposition:a:{j}", "default" if j == 0 else "0"]
+
+            for k, (sub_idx, _) in enumerate(sub_paths):
+                cmd += _lang_meta("s", k, sub_meta[sub_idx])
+                cmd += [f"-disposition:s:{k}", "0"]
+            
+            cmd += ["-c", "copy"]
+            cmd += ffmpeg_attach_args(collect_font_attachments([p for _, p in sub_paths], output_path))
+            cmd += [output_path]
+            return cmd
+
+        muxer.audio_watch = audio_watch     # type: ignore[attr-defined]
+        muxer.sub_watch = sub_watch         # type: ignore[attr-defined]
+        muxer.build_cmd = _build_cmd        # type: ignore[attr-defined]
+        muxer.prepare()
+        logger.info(f"streaming_mux[pipes]: prepared video pipe, waiting for {len(audio_watch)} audio track(s) -> {output_path}")
+        return muxer
 
     def _run_downloads(self) -> bool:
-        """Download every selected stream of every source concurrently on ONE shared progress bar. Returns False if cancelled (Ctrl+C)."""
+        """Download every selected stream of every source concurrently on ONE shared progress bar.
+
+        Returns True to proceed to the merge (also after a 1st Ctrl+C, so partials get muxed),
+        False only on hard kill (2nd Ctrl+C) or an external stop with nothing to merge.
+        """
         self._preresolve_manifest_keys()
+        pipe_muxer: NamedPipeMuxer | None = (
+            self._launch_streaming_mux_manifest() if self._manifest_streaming_mux_eligible() else None
+        )
+        self._active_pipe_muxer = pipe_muxer
+
+        if pipe_muxer is not None:
+            threading.Thread(
+                target=self._start_pipe_ffmpeg_when_audio_ready,
+                args=(pipe_muxer,),
+                daemon=True,
+                name="pipe-mux-ffmpeg-starter",
+            ).start()
+
         for md, source in self._active:
             md.set_key(self._pooled_keys)
             sel = [s for s in md.streams if s.selected and not s.is_external and s.type in _MEDIA_TYPES]
@@ -1137,9 +1588,16 @@ class Generic_Downloader(BaseDownloader):
             md._session_live_decrypt = (
                 bool(sel)
                 and not context_tracker.skip_decrypt
-                and all(getattr(s, "supports_live_decryption", False) for s in sel)
+                and live_decrypt_allowed()
+                and MediaDownloader.all_support_live_decryption(sel)
             )
             md._prepare_labels()
+
+        if self.download_id:
+            download_tracker.update_selected_tracks(
+                self.download_id,
+                [stream for md, _ in self._active for stream in md.streams],
+            )
 
         def _safe_download(md, stream, bm) -> None:
             try:
@@ -1148,7 +1606,7 @@ class Generic_Downloader(BaseDownloader):
                 logger.error(f"Stream download error ({stream.type}/{getattr(stream, 'language', '')}): {exc}", exc_info=True)
 
         bar = DownloadBarManager(self.download_id)
-        stop_event = threading.Event()
+        stop_event = self._graceful_stop
         threads: list[threading.Thread] = []
         try:
             with bar as bm:
@@ -1163,17 +1621,160 @@ class Generic_Downloader(BaseDownloader):
                             t.start()
 
                 join_interruptible(threads, stop_event)
+                self._drain_interrupt_flags(bm)
                 bm.finish_all_tasks()
 
         except KeyboardInterrupt:
+            console.print("\n[yellow]Ctrl+C pressed: finishing the current segment and merging what was downloaded... (press again within 10s to kill everything)\n")
             logger.warning("KeyboardInterrupt — stopping all hybrid sources")
             self._stop_all()
-            stop_event.set()
-            join_interruptible(threads, threading.Event(), hard_timeout=15.0)
+            if pipe_muxer is not None:
+                pipe_muxer.abort()
+            join_interruptible(threads, threading.Event(), hard_timeout=_GRACEFUL_JOIN_SECONDS)
+            if self._force_quit.is_set():
+                return False
+            return True
+        finally:
+            self._active_pipe_muxer = None
+
+        if self._force_quit.is_set():
+            if pipe_muxer is not None:
+                pipe_muxer.abort()
+            return False
+
+        if self._graceful_stop.is_set():
+            # 1st Ctrl+C via the signal handler: stop downloads, drop the
+            # live fast-path, and let the caller merge the partials.
+            if pipe_muxer is not None:
+                pipe_muxer.abort()
+            return True
+
+        if any(md._stop_check() for md, _ in self._active):
+            if pipe_muxer is not None:
+                pipe_muxer.abort()
+            return False
+
+        if pipe_muxer is not None:
+            for i in range(len(pipe_muxer.pipe_paths)):
+                pipe_muxer.close_writer(i)
+
+            mux_result = pipe_muxer.finish()
+            if mux_result.ok:
+                self._pipe_mux_result = os_manager.get_sanitize_path(self.output_path)
+                logger.info(f"streaming_mux[pipes]: finished -> {self._pipe_mux_result}")
+            else:
+                logger.warning(f"streaming_mux[pipes]: ffmpeg failed ({mux_result.error}) — falling back to normal mux")
+                if mux_result.stderr_tail:
+                    logger.warning(f"streaming_mux[pipes]: stderr tail:\n{mux_result.stderr_tail[-500:]}")
+
+        return True
+
+    def _download_mixed_sources(self) -> bool:
+        """Download all selected streams of all sources concurrently, then merge them into a single output file."""
+        self._preresolve_direct_source_keys()
+        self._preresolve_manifest_keys()
+
+        for md, source in self._active:
+            md.set_key(self._pooled_keys)
+            sel = [s for s in md.streams if s.selected and not s.is_external and s.type in _MEDIA_TYPES]
+
+            def _is_encrypted(s) -> bool:
+                drm = getattr(s, "drm", None)
+                try:
+                    return bool(drm and drm.is_encrypted())
+                except Exception:
+                    return False
+
+            encrypted_sel = [s for s in sel if _is_encrypted(s)]
+            label = source.get("label") or (str(source.get("url") or "?")[:60])
+
+            if encrypted_sel and not self._pooled_keys and not source.get("license_url"):
+                kinds = ", ".join(sorted({s.type for s in encrypted_sel}))
+                console.print(
+                    f"[bold red][!] WARNING[/bold red] Source '[yellow]{label}[/yellow]': "
+                    f"{len(encrypted_sel)} encrypted track(s) ([cyan]{kinds}[/cyan]) but no "
+                    f"[bold]key[/bold]/[bold]license_url[/bold] provided - these tracks will stay encrypted."
+                )
+                logger.error(f"Generic source '{label}': encrypted {kinds} stream(s) without key/license — will remain encrypted")
+            elif encrypted_sel and self._pooled_keys and not source.get("license_url"):
+                provided_kids = {kid.lower() for kid, _ in KeysManager.normalize(self._pooled_keys)}
+                for s in encrypted_sel:
+                    track_kids = {k.lower() for k in (s.drm.get_all_kids() if s.drm else [])}
+                    if track_kids and provided_kids.isdisjoint(track_kids):
+                        track_label = f"{s.type} {s.resolution or s.language or ''}".strip()
+                        console.print(f"[bold red][!] WARNING[/bold red] Source '[yellow]{label}[/yellow]': track [yellow]{track_label}[/yellow] needs KID(s) [magenta]{', '.join(track_kids)}[/magenta] ")
+                        logger.error(f"Generic source '{label}': track {track_label} KID(s) {track_kids} not covered by provided keys")
+
+            md._session_live_decrypt = (
+                bool(sel)
+                and not context_tracker.skip_decrypt
+                and live_decrypt_allowed()
+                and MediaDownloader.all_support_live_decryption(sel)
+            )
+            md._prepare_labels()
+
+        if self.download_id:
+            download_tracker.update_selected_tracks(
+                self.download_id,
+                [stream for md, _ in self._active for stream in md.streams],
+            )
+
+        def _safe_download(md, stream, bm) -> None:
+            label = getattr(stream, "_src_label", "") or stream.type
+            logger.info(f"Manifest source '{label}' ({stream.type}) download starting")
+            try:
+                md._download_stream(stream, bm)
+            except Exception as exc:
+                logger.error(f"Stream download error ({stream.type}/{getattr(stream, 'language', '')}): {exc}", exc_info=True)
+
+        direct_results: dict[int, tuple[bool, bool]] = {}
+
+        def _run_direct(i: int, entry: dict[str, Any], bm: DownloadBarManager) -> None:
+            ok, need_stop = self._download_one_direct_source(entry, bm, None)
+            direct_results[i] = (ok, need_stop)
+            self._mark_track_done(entry["label"], entry.get("result", {}).get("path") if ok else None)
+
+        bar = DownloadBarManager(self.download_id)
+        stop_event = self._graceful_stop
+        threads: list[threading.Thread] = []
+        try:
+            with bar as bm:
+                for md, _ in self._active:
+                    bm.add_prebuilt_tasks(md._get_prebuilt_tasks())
+
+                for i, entry in enumerate(self._direct_sources):
+                    t = threading.Thread(target=_run_direct, args=(i, entry, bm), daemon=True)
+                    threads.append(t)
+                    t.start()
+
+                for md, _ in self._active:
+                    for s in md.streams:
+                        if s.selected and not s.is_external and s.type in _MEDIA_TYPES:
+                            t = threading.Thread(target=_safe_download, args=(md, s, bm), daemon=True)
+                            threads.append(t)
+                            t.start()
+
+                join_interruptible(threads, stop_event)
+                self._drain_interrupt_flags(bm)
+                bm.finish_all_tasks()
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Ctrl+C pressed: finishing the current segment and merging what was downloaded... (press again within 10s to kill everything)\n")
+            logger.warning("KeyboardInterrupt — stopping all mixed sources")
+            self._stop_all()
+            join_interruptible(threads, threading.Event(), hard_timeout=_GRACEFUL_JOIN_SECONDS)
+            if self._force_quit.is_set():
+                return False
+            return True
+
+        if self._force_quit.is_set():
+            return False
+
+        if any(need_stop for _ok, need_stop in direct_results.values()):
             return False
 
         if any(md._stop_check() for md, _ in self._active):
             return False
+
         return True
 
     def _dv_entry(self, video_track: dict[str, Any]) -> dict[str, Any]:
@@ -1275,20 +1876,34 @@ class Generic_Downloader(BaseDownloader):
         return status
 
     def start(self) -> DownloadResult:
+        self._install_interrupt_handler()
         try:
             return self._start()
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupt received — stopping all sources...")
             logger.warning("KeyboardInterrupt during hybrid pipeline")
             self._stop_all()
+            if self._force_quit.is_set():
+                return self._fail("cancelled")
+            
+            # 1st press during merge: fall through to partial merge below
+            # is handled by _start()'s own except; here just cancel.
             return self._fail("cancelled")
+        finally:
+            self._restore_interrupt_handler()
 
     def _start(self) -> DownloadResult:
+        from VibraVid.remote.capture import reject_if_capturing
+
+        rejected = reject_if_capturing("a multi-source download")
+        if rejected:
+            return DownloadResult(None, True, rejected)
+
         if self.file_already_exists:
             console.print("[yellow]File already exists.")
             return DownloadResult(self.output_path, False, None)
 
-        os_manager.create_path(self.output_dir)
+        self._create_work_dirs()
 
         if self.chapters:
             logger.info(f"Adding {len(self.chapters)} external chapter(s).")
@@ -1329,28 +1944,52 @@ class Generic_Downloader(BaseDownloader):
         if self.download_id:
             download_tracker.update_status(self.download_id, "Downloading ...")
 
-        if self._direct_sources and not self._download_direct_sources():
-            return self._fail("cancelled")
+        if self._direct_sources and self._active:
+            if not self._download_mixed_sources():
+                return self._fail("cancelled")
+        else:
+            if self._direct_sources and not self._download_direct_sources():
+                return self._fail("cancelled")
 
-        if not self._run_downloads():
-            return self._fail("cancelled")
+            if not self._run_downloads():
+                return self._fail("cancelled")
 
-        # ── 5) Mux
+        # ── 5) Mux (skipped only on 2nd Ctrl+C / hard kill)
+        self._drain_interrupt_flags()
+        if self._force_quit.is_set():
+            return self._fail("cancelled")
+        
+        gui_err = self._gui_cancel_error()
+        if gui_err:
+            return self._fail(gui_err)
+
         status = self._collect_status()
         if self._no_media_downloaded(status):
             logger.error("No media downloaded")
             return self._fail("No media downloaded")
+        
+        if context_tracker.is_gui and self._generic_failed_segments():
+            n = self._generic_failed_segments()
+            logger.error(f"{n} segment(s) failed to download")
+            return self._fail(f"{n} segment(s) failed to download")
 
         if self.download_id:
             download_tracker.update_status(self.download_id, "Muxing ...")
 
         self.media_downloader = SimpleNamespace(
             decrypt_failures=[f for md, _src in self._active for f in getattr(md, "decrypt_failures", None) or []],
-            streaming_mux_result=self._direct_streaming_mux_result,
+            streaming_mux_result=self._pipe_mux_result or self._direct_streaming_mux_result,
             streaming_mux_chapters_injected=False,
         )
 
-        final_file = self._merge_files(status)
+        try:
+            final_file = self._merge_files(status)
+        except KeyboardInterrupt:
+            logger.warning("KeyboardInterrupt during merge — aborting without output")
+            self._abort_all()
+            return self._fail("cancelled")
+        if self._force_quit.is_set():
+            return self._fail("cancelled")
         if not final_file:
             return self._fail(self.error or "Merge failed")
 

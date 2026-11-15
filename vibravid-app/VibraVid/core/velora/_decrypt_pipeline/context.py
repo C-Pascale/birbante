@@ -2,6 +2,7 @@
 
 import queue
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,6 +29,13 @@ class _SegmentDownloadContext:
     stream_dir: Path
     all_headers: dict
     progress_label: str
+    default_ext: str = ""
+    live_decryption: bool = False
+
+    # Callbacks bound to this context (stop request / progress bar / velora events)
+    stop: Callable[[], bool] | None = None
+    progress_cb: Callable[..., None] | None = None
+    event_cb: Callable[[dict], None] | None = None
 
     # Segment bookkeeping
     key_cache: dict[str, bytes] = field(default_factory=dict)
@@ -44,7 +52,9 @@ class _SegmentDownloadContext:
     decrypt_errors: list[str] = field(default_factory=list)
     seg_errors: list[str] = field(default_factory=list)
     decrypt_aborted_reason: str | None = None
+    decrypt_lock: threading.Lock = field(default_factory=threading.Lock)
     decrypt_threads: list[threading.Thread] = field(default_factory=list)
+    decrypt_stop: threading.Event = field(default_factory=threading.Event)
     key_sanity_checked: bool = False
 
     # Live merge / streaming mux

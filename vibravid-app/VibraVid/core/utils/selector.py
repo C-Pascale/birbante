@@ -4,9 +4,11 @@ import logging
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 from VibraVid.core.utils.codec import DV_CODEC_PREFIXES, get_codec_token
-from VibraVid.core.utils.language import resolve_iso639_1, resolve_iso639_2, resolve_locale
+from VibraVid.core.utils.language import canonical_iso639_2, resolve_iso639_1, resolve_locale
+from VibraVid.utils import config_manager
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +19,13 @@ NON_MUXABLE_AUDIO_CODECS = frozenset({"dtsx"})
 NON_MUXABLE_AUDIO_ID_PREFIXES = ("dts-x", "atmos")
 _UNSUPPORTED_VIDEO_CODEC_PREFIXES = ("vp09", "vp90", "vp08", "av01", "av1")
 _LANG_FLAG_AFFIXES = frozenset({"forced", "cc", "sdh"})
+_CODEC_FAMILIES = {
+    "hevc": ("hvc1", "hev1", "hevc", "h265"),
+    "avc": ("avc1", "avc3", "avc", "h264"),
+    "av1": ("av01", "av1"),
+    "vp9": ("vp09", "vp9"),
+}
+
 
 
 def split_audio_slots(raw: str) -> dict[int, str] | None:
@@ -36,6 +45,17 @@ def split_audio_slots(raw: str) -> dict[int, str] | None:
         slots.setdefault(slot_num, []).append(lang)
 
     return {num: "|".join(langs) for num, langs in slots.items()}
+
+
+def filter_language_order(raw: str, stream_type: str) -> list[str]:
+    """Language tokens of a select_audio/select_subtitle value in the order they rank: as written ("ita|eng", "ita eng", "l=ita|eng"), slots by number ("2eng|1ita" -> ita, eng). Empty for filters that name no language ("best", "all", "false", a codec or an id)."""
+    r = (raw or "").strip()
+    if not r or r.lower() in _AUDIO_SLOT_RESERVED:
+        return []
+
+    slots = split_audio_slots(r)
+    langs = "|".join(slots[num] for num in sorted(slots)) if slots else (FilterSpec.parse(r, stream_type).langs or "")
+    return [t for t in re.split(r"[|\s]+", langs) if t and t.lower() not in ("best", "worst")]
 
 
 def _height(s) -> int:
@@ -65,6 +85,11 @@ def _codecs(s) -> str:
     return (getattr(s, "codecs", "") or "").strip().lower()
 
 
+# CUSTOM (forse da rivedere)
+def configured_mux_dtsx() -> bool:
+    legacy = config_manager.config.get_bool("CODEC", "mux_dtsx", default=False)
+    return config_manager.config.get_bool("PROCESS", "mux_dtsx", default=False) or legacy
+
 
 def _is_unmuxable_audio(s, mux_dtsx: bool = False) -> bool:
     if getattr(s, "type", "") != "audio":
@@ -82,9 +107,14 @@ def _is_unmuxable_audio(s, mux_dtsx: bool = False) -> bool:
         return False
     return not mux_dtsx
 
+def _codec_family(codecs: str) -> str:
+    """The codec family a codec string or user token belongs to ("hvc1.2.4" and "H265" -> "hevc"), "" when unknown."""
+    codecs = (codecs or "").strip().lower()
+    return next((family for family, prefixes in _CODEC_FAMILIES.items() if codecs.startswith(prefixes)), "")
+
 
 def _is_h265(s) -> bool:
-    return _codecs(s).startswith(("hvc1", "hev1", "hevc", "h265"))
+    return _codec_family(_codecs(s)) == "hevc"
 
 
 def _is_hdr10(s) -> bool:
@@ -93,7 +123,7 @@ def _is_hdr10(s) -> bool:
 
 def _is_dv(s) -> bool:
     codecs = (getattr(s, "codecs", "") or "").lower()
-    if any(codecs.startswith(p) for p in DV_CODEC_PREFIXES):
+    if any(token.strip().startswith(DV_CODEC_PREFIXES) for token in codecs.split(",")):
         return True
     return (getattr(s, "video_range", "") or "").upper() == "DV"
 
@@ -105,9 +135,13 @@ def _native_dv_codec(s) -> str:
         if token.startswith(DV_CODEC_PREFIXES):
             return token
 
-    codecs = (getattr(s, "codecs", "") or "").lower().strip()
-    if codecs.startswith(DV_CODEC_PREFIXES) and codecs.split(".")[1:2] in (["05"], ["08"]):
-        return codecs.split(",")[0]
+    for codecs in (getattr(s, "codecs", "") or "").lower().split(","):
+        codecs = codecs.strip()
+        if codecs.startswith(DV_CODEC_PREFIXES):
+            return codecs
+
+    if (getattr(s, "video_range", "") or "").upper() == "DV":
+        return "dv"
 
     return ""
 
@@ -584,10 +618,20 @@ def _matches_codec(s, token: str) -> bool:
     """Prefix/substring match; unknown codec treated as matching."""
     if not token:
         return True
+    
+    normalized_token = token.lower()
+    if normalized_token in {"dv", "dvh"} or normalized_token.startswith(DV_CODEC_PREFIXES):
+        return _is_dv(s)
+    
     raw = _codecs(s)
     if not raw:
         return True
-    return raw.startswith(token.lower()) or token.lower() in raw
+    
+    # Both sides also by codec family ("AAC" -> "mp4a", service "aac" -> "mp4a")
+    stream_type = getattr(s, "type", "")
+    wanted = {normalized_token, get_codec_token(normalized_token, stream_type).lower()}
+    names = {raw, get_codec_token(raw, stream_type).lower()}
+    return any(name.startswith(want) or want in name for want in wanted for name in names)
 
 
 def _strip_lang_flag_affixes(tag: str) -> str:
@@ -617,8 +661,8 @@ def _matches_lang(s, langs: str) -> bool:
     rl = _resolved_language(s)
     sl_base = _strip_lang_flag_affixes(sl)
     rl_base = _strip_lang_flag_affixes(rl)
-    sl_iso = resolve_iso639_2(sl_base) if sl_base else "und"
-    rl_iso = resolve_iso639_2(rl_base) if rl_base else "und"
+    sl_iso = canonical_iso639_2(sl_base) if sl_base else "und"
+    rl_iso = canonical_iso639_2(rl_base) if rl_base else "und"
 
     for t in tokens:
         if t == sl or t == rl:
@@ -635,7 +679,7 @@ def _matches_lang(s, langs: str) -> bool:
                 return True
             continue  # no base-language fallback for region-qualified tokens
 
-        t_iso = resolve_iso639_2(t)
+        t_iso = canonical_iso639_2(t)
         if t_iso != "und" and (t_iso == sl_iso or t_iso == rl_iso):
             return True
     return False
@@ -758,6 +802,23 @@ def _subtitle_matches_request(s, base: str, req_flags: set) -> bool:
     return req_flags.issubset(sflags)
 
 
+def tag_matches_filter(raw: str, stream_type: str, language: str, forced: bool = False, cc: bool = False, sdh: bool = False) -> bool:
+    """Whether a track known only by its language tag (an external one, or a closed caption inside the video) is asked for by a select_audio / select_subtitle value.
+
+    It matches like a manifest stream does (ISO 639-1/2, locales, names: "spa" is "es-419"): any language of the filter, whichever its slot ("1ita|2eng" asks for both: there is no pool to choose among), and the flags of a token ("ita_forced") must be carried by the track.
+    """
+    value = (raw or "").strip()
+    if not value or value.lower() == "all":
+        return True
+    
+    if value.lower() == "false":
+        return False
+
+    track = SimpleNamespace(language=language, resolved_language=language, forced=forced, is_cc=cc, is_sdh=sdh)
+    requests = _parse_subtitle_lang_requests("|".join(filter_language_order(value, stream_type)))
+    return any(_subtitle_matches_request(track, base, flags) for base, flags in requests)
+
+
 def _subtitle_variant_key(s) -> tuple[str, ...]:
     """Variant bucket used for plain language requests (no explicit flags)."""
     flags = _subtitle_flags(s)
@@ -794,9 +855,10 @@ class StreamSelector:
         mux_dtsx: bool = False,
         drop_clear_av: bool = False,
         dv_top_tier_tolerance: float | None = None,
+        codec_priority: list[str] | None = None,
     ):
         raw_vf = _normalize_filter_value(video_filter, "best").strip()
-        self._hybrid = raw_vf.lower() == "hybrid"  # select_video in config.json
+        self._hybrid = raw_vf.lower() == "hybrid"
         self._vf = "best" if self._hybrid else raw_vf
         self._af = _normalize_filter_value(audio_filter, "best").strip()
         self._sf = _normalize_filter_value(subtitle_filter, "all").strip()
@@ -811,6 +873,7 @@ class StreamSelector:
         self._mux_dtsx = mux_dtsx
         self._drop_clear_av = drop_clear_av
         self._dv_top_tier_tolerance = dv_top_tier_tolerance
+        self._codec_priority = [family for family in map(_codec_family, codec_priority or []) if family]
         self.no_match = False
 
     def apply(self, streams: list) -> tuple[str, str, str]:
@@ -968,8 +1031,15 @@ class StreamSelector:
         result = SelectionResult(select_best=spec.select_best, extra=dict(spec.extra))
         videos = [s for s in streams if getattr(s, "type", "") == "video"]
         videos = self._drop_unsupported_video(videos)
+        codec_filter = (spec.codec or "").lower()
+        explicit_dv_filter = codec_filter in {"dv", "dvh"} or codec_filter.startswith(DV_CODEC_PREFIXES)
         if self._dv_top_tier_tolerance is not None:
             videos = self._drop_rogue_top_tier(videos, self._dv_top_tier_tolerance)
+        if not self._hybrid:
+            if self._dv_auto and not explicit_dv_filter:
+                non_dv = [s for s in videos if not _is_dv(s)]
+                if non_dv:
+                    videos = non_dv
         if self._hybrid:
             non_dv = [s for s in videos if not _is_dv(s)]
             if non_dv:
@@ -1058,7 +1128,7 @@ class StreamSelector:
                 return result
 
         had_constraints = bool(spec.res or spec.codec)
-        if spec.select_best and (self._prefer_h265 or self._prefer_hdr10):
+        if spec.select_best and (self._prefer_h265 or self._prefer_hdr10 or self._codec_priority):
             pick_exact = self._best_with_preferences
         else:
             pick_exact = _best if spec.select_best else _worst
@@ -1119,6 +1189,11 @@ class StreamSelector:
                 result.matched_res = str(actual_h)
         return result
 
+    def _codec_rank(self, stream) -> int:
+        """Position of the stream's codec family in the requested priority, higher is better; unlisted families rank last."""
+        family = _codec_family(_codecs(stream))
+        return len(self._codec_priority) - self._codec_priority.index(family) if family in self._codec_priority else 0
+
     def _best_with_preferences(self, streams: list):
         return max(
             streams,
@@ -1126,6 +1201,7 @@ class StreamSelector:
                 int(self._prefer_hdr10 and _is_hdr10(stream)),
                 int(self._prefer_h265 and _is_h265(stream)),
                 _height(stream),
+                self._codec_rank(stream),
                 _bitrate(stream),
             ),
         ) if streams else None

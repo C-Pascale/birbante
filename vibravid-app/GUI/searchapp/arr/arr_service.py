@@ -6,10 +6,13 @@ import logging
 import os
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
 
 from django.db import close_old_connections
 from django.utils import timezone
+
+from VibraVid.utils import config_manager
 
 logger = logging.getLogger("ARR")
 
@@ -18,13 +21,7 @@ _enqueue_lock = threading.Lock()
 
 
 def _load_arr_config() -> dict:
-    """Load the 'arr' section from Conf/config.json, with env-var overrides."""
-    conf_dir = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))),
-        "Conf",
-    )
-    config_path = os.path.join(conf_dir, "config.json")
-
+    """Load the 'arr' section from Conf/config.toml, with env-var overrides."""
     arr_cfg = {
         "enabled": False,
         "enable_polling": True,
@@ -35,6 +32,7 @@ def _load_arr_config() -> dict:
         "full_resync_interval": 21600,
         "max_concurrent_downloads": 1,
         "download_timeout": 7200,
+        "max_retry_attempts": 5,
         "webhook_priority_enabled": True,
         "native_webhook_priority_window_seconds": 120,
         "seerr_fallback_delay_seconds": 20,
@@ -48,13 +46,11 @@ def _load_arr_config() -> dict:
     }
 
     try:
-        with open(config_path, encoding="utf-8") as f:
-            full_cfg = json.load(f)
-        file_arr = full_cfg.get("ARR", {})
+        file_arr = config_manager.config.get_section("ARR")
         if file_arr:
             arr_cfg.update(file_arr)
     except Exception as exc:
-        logger.warning(f"Could not read ARR config from config.json: {exc}")
+        logger.warning(f"Could not read ARR config from config.toml: {exc}")
 
     # Environment variable overrides (higher priority)
     def _env(key, default=None):
@@ -108,6 +104,8 @@ def _load_arr_config() -> dict:
         arr_cfg["enable_sonarr_webhook"] = _env_bool("ENABLE_SONARR_WEBHOOK")
     if _env("ENABLE_RADARR_WEBHOOK") is not None:
         arr_cfg["enable_radarr_webhook"] = _env_bool("ENABLE_RADARR_WEBHOOK")
+    if _env("ARR_MAX_RETRY_ATTEMPTS"):
+        arr_cfg["max_retry_attempts"] = _env_int("ARR_MAX_RETRY_ATTEMPTS", 5)
     if _env("ARR_MAX_CONCURRENT_DOWNLOADS"):
         arr_cfg["max_concurrent_downloads"] = _env_int("ARR_MAX_CONCURRENT_DOWNLOADS", 1)
     if _env("ARR_WEBHOOK_PRIORITY_ENABLED") is not None:
@@ -175,7 +173,9 @@ def _normalize_external_id(value) -> str | None:
     if value in (None, "") or isinstance(value, bool):
         return None
     value = str(value).strip()
-    return value or None
+
+    # Sonarr/Radarr use 0 for "no id"; it is never a real TMDB/TVDB/IMDB id.
+    return value if value and value != "0" else None
 
 
 def _series_tmdb_id(series: dict, fallback_tmdb_id=None) -> str | None:
@@ -268,10 +268,18 @@ def _enqueue_if_new(
             .first()
         )
         if reusable:
+            max_attempts = int(_load_arr_config().get("max_retry_attempts") or 0)
+            if sync_source == "polling" and max_attempts and reusable.attempts >= max_attempts:
+                logger.debug(f"Skipping {key}: gave up after {reusable.attempts} failed attempts")
+                return False
+            
+            if sync_source != "polling":
+                reusable.attempts = 0
+            
             reusable.completed_at = None
             reusable.started_at = None
             reusable.success = None
-            reusable.save(update_fields=["completed_at", "started_at", "success"])
+            reusable.save(update_fields=["completed_at", "started_at", "success", "attempts"])
             reusable.media_request.status = ArrMediaRequest.Status.PENDING
             reusable.media_request.sync_source = sync_source
             reusable.media_request.last_synced_at = timezone.now()
@@ -419,6 +427,23 @@ def _skip_unmonitored_movie(radarr, item: dict, context: str) -> bool:
     return True
 
 
+def _episode_has_aired(episode: dict) -> bool:
+    """True when Sonarr gives the episode an air date that is not in the future."""
+    air_date = episode.get("airDateUtc")
+    if not air_date:
+        return False
+    
+    try:
+        aired_at = datetime.fromisoformat(str(air_date).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    
+    if aired_at.tzinfo is None:
+        aired_at = aired_at.replace(tzinfo=dt_timezone.utc)
+    
+    return aired_at <= timezone.now()
+
+
 def _skip_unmonitored_episode(sonarr, item: dict, season: dict, episode: dict, context: str) -> bool:
     """Skip a pending episode queue row if Sonarr currently marks it unmonitored."""
     if _is_sonarr_episode_monitored(sonarr, item, episode):
@@ -544,9 +569,10 @@ def _targeted_sync_with_retry(
     return trigger_polling_sync(full_resync=True)
 
 
-def trigger_polling_sync(full_resync: bool = False) -> int:
+def trigger_polling_sync(full_resync: bool = False, manual: bool = False) -> int:
     """
     Run a polling sync against Sonarr/Radarr.
+    A manual sync gives the items that reached the retry cap another round of attempts.
     Returns the number of newly enqueued items.
     """
     close_old_connections()
@@ -564,11 +590,18 @@ def trigger_polling_sync(full_resync: bool = False) -> int:
 
     arr_views_mod.set_max_download_slots(cfg.get("max_concurrent_downloads", 1))
 
+    from searchapp.log_retention import purge_old_logs
+
     from .downloader_service import ArrDownloaderService
     from .processor_service import ArrProcessorService
 
+    purge_old_logs()
     _reconcile_orphaned_downloads(older_than_seconds=cfg.get("download_timeout", 7200))
     _reconcile_unmonitored_pending(sonarr=sonarr, radarr=radarr)
+    if manual:
+        from searchapp.models import ArrProcessingQueue
+
+        ArrProcessingQueue.objects.filter(success=False).update(attempts=0)
 
     processor = ArrProcessorService(
         sonarr=sonarr,
@@ -720,6 +753,9 @@ def trigger_webhook_sync(event_data: dict) -> int:
         # Seerr/Overseerr payload format
         media_type = media.get("media_type", "").lower()  # "movie" or "tv"
         tmdb_id = media.get("tmdbId")
+        # Seerr sends the TVDB id too: use it, TMDB often has no TVDB link for the show and
+        # Sonarr may have no TMDB id for it.
+        tvdb_id = _normalize_external_id(media.get("tvdbId"))
         media_title = media.get("title", "")
         logger.info("[trigger_webhook_sync] Detected Seerr payload format")
     elif series:
@@ -947,8 +983,8 @@ def trigger_webhook_sync(event_data: dict) -> int:
             logger.error(f"[trigger_webhook_sync] Failed to get episodes: {exc}", exc_info=True)
             return trigger_polling_sync(full_resync=True)
 
-        # Filter: monitored episodes without files
-        missing_eps = [e for e in episodes if e.get("monitored") and not e.get("hasFile")]
+        # Filter: monitored, already aired episodes without files
+        missing_eps = [e for e in episodes if e.get("monitored", True) is not False and not e.get("hasFile") and _episode_has_aired(e)]
 
         if not missing_eps:
             logger.info(f"[trigger_webhook_sync] Series '{matched['title']}' has no monitored episodes without files")
@@ -1109,8 +1145,8 @@ def trigger_sonarr_webhook_sync(event_data: dict) -> int:
             logger.error(f"[Sonarr WH] Failed to get episodes for series {series_id}: {exc}", exc_info=True)
             return trigger_polling_sync(full_resync=True)
 
-        # Filter: monitored episodes without files
-        missing_eps = [e for e in episodes if e.get("monitored") and not e.get("hasFile")]
+        # Filter: monitored, already aired episodes without files
+        missing_eps = [e for e in episodes if e.get("monitored", True) is not False and not e.get("hasFile") and _episode_has_aired(e)]
 
         if not missing_eps:
             logger.info(f"[Sonarr WH] Series '{serie['title']}' has no monitored episodes without files")
@@ -1342,7 +1378,8 @@ def _mark_completed(item: dict, season_num=None, ep_num=None):
         if queue_entry:
             queue_entry.completed_at = timezone.now()
             queue_entry.success = True
-            queue_entry.save(update_fields=["completed_at", "success"])
+            queue_entry.attempts = 0
+            queue_entry.save(update_fields=["completed_at", "success", "attempts"])
             queue_entry.media_request.status = ArrMediaRequest.Status.COMPLETED
             queue_entry.media_request.save(update_fields=["status"])
     except Exception as exc:
@@ -1359,11 +1396,19 @@ def _mark_failed(item: dict, error: str, season_num=None, ep_num=None):
         if queue_entry:
             queue_entry.completed_at = timezone.now()
             queue_entry.success = False
-            queue_entry.save(update_fields=["completed_at", "success"])
             status = ArrMediaRequest.Status.FAILED
             normalized_error = (error or "").lower()
+            
             if "import_not_confirmed" in normalized_error or "import not confirmed" in normalized_error:
                 status = ArrMediaRequest.Status.IMPORT_PENDING
+            
+            if "unmonitored" not in normalized_error:
+                queue_entry.attempts += 1
+                max_attempts = int(_load_arr_config().get("max_retry_attempts") or 0)
+                if max_attempts and queue_entry.attempts == max_attempts:
+                    logger.warning(f"Giving up on {key} after {max_attempts} failed attempts: retried only by a manual sync or a webhook")
+            
+            queue_entry.save(update_fields=["completed_at", "success", "attempts"])
             queue_entry.media_request.status = status
             queue_entry.media_request.save(update_fields=["status"])
     except Exception as exc:

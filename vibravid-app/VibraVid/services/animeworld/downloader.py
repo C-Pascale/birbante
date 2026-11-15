@@ -8,10 +8,11 @@ from rich.prompt import Prompt
 from VibraVid.core.downloader import MP4_Downloader
 from VibraVid.core.ui.tracker import context_tracker
 from VibraVid.player.sweetpixel import VideoSource
-from VibraVid.services._base import Entries, anime_folder, site_constants
-from VibraVid.services._base.tv_display_manager import manage_selection, map_episode_path
+from VibraVid.services._base import Entries, anime_folder, print_episode_header, site_constants, site_tag
+from VibraVid.services._base.tv_display_manager import manage_selection, map_episode_path, map_movie_path
 from VibraVid.services._base.tv_download_manager import _is_user_stop_requested
 from VibraVid.utils import os_manager, start_message
+from VibraVid.utils.media.anime_naming import series_name_and_year
 
 from .scrapper import ScrapSerie
 
@@ -29,12 +30,12 @@ def download_film(select_title: Entries):
 
     # Get episode information
     episode_data = episodes[0]
-    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} -> ([cyan]{scrape_serie.get_name()}) \n")
+    console.print(f"[red]{site_tag()} ([cyan]{scrape_serie.get_name()}) \n")
 
     # Define filename and path for the downloaded video
-    serie_name_with_year = os_manager.get_sanitize_file(scrape_serie.get_name(), select_title.year)
-    mp4_name = f"{serie_name_with_year}.mp4"
-    mp4_path = anime_folder(serie_name_with_year.replace(".mp4", ""))
+    path_components, filename = map_movie_path(scrape_serie.get_name(), getattr(select_title, "year", None))
+    mp4_name = f"{filename}.mp4"
+    mp4_path = anime_folder(*path_components)
 
     # Create output folder
     os_manager.create_path(mp4_path)
@@ -50,7 +51,7 @@ def download_film(select_title: Entries):
     return MP4_Downloader(url=str(mp4_link).strip(), path=os.path.join(mp4_path, mp4_name))
 
 
-def download_episode(episode_data, index_select, scrape_serie):
+def download_episode(episode_data, index_select, scrape_serie, season_number=1):
     """
     Downloads a specific episode from the specified season.
     """
@@ -60,17 +61,18 @@ def download_episode(episode_data, index_select, scrape_serie):
     episode_number = index_select + 1
     episode_name = f"Episode {episode_number}"
     series_name = scrape_serie.get_name()
-    console.print(f"\n[yellow]Download: [red]{site_constants.SITE_NAME} -> [cyan]{series_name} ([cyan]E{episode_number}) \n")
+    print_episode_header(series_name, episode=episode_number)
+    folder_name, folder_year = getattr(scrape_serie, "series_identity", None) or (series_name, None)
 
     # Add episode information to context tracker
-    context_tracker.season = 1
+    context_tracker.season = season_number
     context_tracker.episode = episode_number
     context_tracker.episode_name = episode_name
 
     path_components, filename = map_episode_path(
-        series_name=series_name,
-        series_year=None,
-        season_number=1,
+        series_name=folder_name,
+        series_year=folder_year,
+        season_number=season_number,
         episode_number=episode_number,
         episode_name=episode_name,
         absolute_number=episode_number,
@@ -115,11 +117,16 @@ def download_series(
         last_command = episode_selection
 
     list_episode_select = manage_selection(last_command, len(episodes))
+    mal_id, anilist_id = getattr(scrape_serie, "get_external_ids", lambda: (None, None))()
+    scrape_serie.series_identity = series_name_and_year(
+        scrape_serie.get_name(), mal_id=mal_id, anilist_id=anilist_id, tmdb_id=getattr(select_title, "tmdb_id", None)
+    )
+    season_number = int(season_selection) if str(season_selection or "").isdigit() and int(season_selection) > 0 else 1
 
     # Download selected episodes
     if len(list_episode_select) == 1 and last_command != "*":
         obj_episode = episodes[list_episode_select[0] - 1]
-        return download_episode(obj_episode, list_episode_select[0] - 1, scrape_serie)
+        return download_episode(obj_episode, list_episode_select[0] - 1, scrape_serie, season_number)
     else:
         for i_episode in list_episode_select:
             if _is_user_stop_requested():
@@ -128,7 +135,7 @@ def download_series(
 
             obj_episode = episodes[i_episode - 1]
             try:
-                path, kill_handler, msg_error = download_episode(obj_episode, i_episode - 1, scrape_serie)
+                path, kill_handler, msg_error = download_episode(obj_episode, i_episode - 1, scrape_serie, season_number)
             except Exception as e:
                 console.print(f"[red]Error in episode {i_episode}: {e}")
                 continue

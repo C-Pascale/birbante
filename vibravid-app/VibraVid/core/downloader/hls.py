@@ -2,7 +2,6 @@
 
 import logging
 import os
-import time
 from collections.abc import Callable
 
 from rich.console import Console
@@ -12,27 +11,25 @@ from VibraVid.core.drm.system import DRMType, _DRMSystems
 from VibraVid.core.manifest.stream import track_label
 from VibraVid.core.muxing.helper.sub import extract_embedded_cc
 from VibraVid.core.muxing.helper.video.hybrid import split_other_tracks
-from VibraVid.core.ui.tracker import context_tracker, download_tracker
-from VibraVid.core.utils.media_players import MediaPlayers
-from VibraVid.core.velora.downloader import MediaDownloader
+from VibraVid.core.ui.tracker import context_tracker
+from VibraVid.core.utils.language import resolve_iso639_2, subtitle_flags
 from VibraVid.core.velora.util.formatting import (
     parse_max_segments as _parse_max_segments,
 )
 from VibraVid.core.velora.util.formatting import (
     parse_max_time as _parse_max_time,
 )
-from VibraVid.setup import get_prd_path, get_wvd_path, resolve_service_cdm_paths
 from VibraVid.utils import config_manager
 from VibraVid.utils.http_client import get_headers
 
 from .base import BaseDownloader, DownloadResult
+from .drm_keys import effective_manual_key, fetch_drm_keys, selected_video_height
 
 console = Console()
 logger = logging.getLogger(__name__)
 
 EXTENSION_OUTPUT = config_manager.config.get("PROCESS", "extension")
 SKIP_DOWNLOAD = config_manager.config.get_bool("DOWNLOAD", "skip_download")
-DELAY_SS = config_manager.config.get_int("DOWNLOAD", "delay_after_download")
 EXTRACT_EMBEDDED_CC = config_manager.config.get_bool("DOWNLOAD", "extract_embedded_cc", default=False)
 
 
@@ -64,6 +61,9 @@ class HLS_Downloader(BaseDownloader):
         has_drm: bool = False,
         custom_filters: dict | None = None,
         display_selected_only: bool = False,
+        ad_decision_fn: Callable[[str, str | None, dict | None], dict] | None = None,
+        embedded_audio_language: str | None = None,
+        required_audio_languages: list[str] | None = None,
     ):
         """
         Parameters:
@@ -91,6 +91,7 @@ class HLS_Downloader(BaseDownloader):
         self.m3u8_content = m3u8_content
         self.headers = headers or get_headers()
         self.manifest_refresh_fn = manifest_refresh_fn
+        self.ad_decision_fn = ad_decision_fn
 
         self.license_url = str(license_url).strip() if license_url else None
         self.license_headers = license_headers or self.headers
@@ -98,7 +99,7 @@ class HLS_Downloader(BaseDownloader):
         self.license_data = license_data
         self.license_request_fn = license_request_fn
         self.drm_preference = drm_preference
-        self.key = key
+        self.key = effective_manual_key(key)
         # Auto-override: real DRM args always imply DRM, regardless of the caller-supplied flag.
         self.has_drm = has_drm or bool(license_url or license_data or license_request_fn or key)
         if self.has_drm and not has_drm:
@@ -111,6 +112,8 @@ class HLS_Downloader(BaseDownloader):
         self.max_time = _parse_max_time(max_time if max_time is not None else context_tracker.max_time)
         self.other_tracks = other_tracks or []
         self.custom_filters = custom_filters or None
+        self.embedded_audio_language = embedded_audio_language
+        self.required_audio_languages = required_audio_languages or []
         self.display_selected_only = display_selected_only
         self.chapters = chapters if chapters is not None else context_tracker.chapters
         self.poster_url = context_tracker.poster_url or poster_url or context_tracker.fallback_poster_url
@@ -128,15 +131,16 @@ class HLS_Downloader(BaseDownloader):
                 self.hls_enc_override["iv"] = hls_iv.hex()
         logger.info(f"Initialized HLS_Downloader with URL: {self.m3u8_url}, License URL: {self.license_url}, DRM Pref: {self.drm_preference}, Max Segments: {self.max_segments}, Max Time: {self.max_time}")
 
-        wvd_override, prd_override = resolve_service_cdm_paths(context_tracker.site_name)
-        self.drm_manager = DRMManager(
-            wvd_override or get_wvd_path(),
-            prd_override or get_prd_path(),
-            config_manager.config.get_dict("DRM", "widevine", default={}),
-            config_manager.config.get_dict("DRM", "playready", default={}),
-            config_manager.config.get_bool("DRM", "prefer_remote_cdm"),
-        )
-
+        self.drm_manager = DRMManager.for_site(context_tracker.site_name)
+        if context_tracker.audio_filter and self.required_audio_languages and output_path:
+            output_path = str(output_path)
+            audio_tag = "+".join(dict.fromkeys(resolve_iso639_2(language).upper()
+                                             for language in self.required_audio_languages))
+            if "%(language)" in output_path:
+                output_path = output_path.replace("%(language)", audio_tag)
+            elif f"[{audio_tag}]" not in os.path.basename(output_path):
+                stem, ext = os.path.splitext(output_path)
+                output_path = f"{stem} [{audio_tag}]{ext}"
         super().__init__(output_path, "_hls_temp", sanitize_path=sanitize_path)
 
     def _collect_drm_from_streams(self, streams: list) -> dict[str, list[dict]]:
@@ -297,51 +301,22 @@ class HLS_Downloader(BaseDownloader):
 
         return result
 
-    def _fetch_keys(self, drm_psshs: dict[str, list[dict]]) -> list[str]:
+    def _fetch_keys(self, drm_psshs: dict[str, list[dict]], streams: list | None = None) -> list[str]:
         """Dispatch key fetch to DRMManager using the configured drm_preference"""
-        keys = None
-
-        if self.drm_preference == DRMType.WIDEVINE and drm_psshs.get(DRMType.WIDEVINE):
-            try:
-                keys = self.drm_manager.get_wv_keys(
-                    drm_psshs[DRMType.WIDEVINE],
-                    self.license_url,
-                    license_data=self.license_data,
-                    license_certificate=self.license_certificate,
-                    headers=self.license_headers,
-                    key=self.key,
-                    license_request_fn=self.license_request_fn,
-                )
-            except Exception as exc:
-                logger.error(f"Widevine key fetch failed: {exc}")
-
-        if self.drm_preference == DRMType.PLAYREADY and drm_psshs.get(DRMType.PLAYREADY):
-            try:
-                keys = self.drm_manager.get_pr_keys(
-                    drm_psshs[DRMType.PLAYREADY],
-                    self.license_url,
-                    headers=self.license_headers,
-                    key=self.key,
-                    license_data=self.license_data,
-                    license_request_fn=self.license_request_fn,
-                )
-            except Exception as exc:
-                logger.error(f"PlayReady key fetch failed: {exc}")
-
-        if self.drm_preference == DRMType.FAIRPLAY and drm_psshs.get(DRMType.FAIRPLAY):
-            try:
-                keys = self.drm_manager.get_fp_keys(
-                    drm_psshs[DRMType.FAIRPLAY],
-                    self.license_url,
-                    key=self.key,
-                )
-            except Exception as exc:
-                logger.error(f"FairPlay key fetch failed: {exc}")
-
-        if not keys and self.key:
-            keys = [self.key] if isinstance(self.key, str) else list(self.key)
-
-        return keys or []
+        return fetch_drm_keys(
+            self.drm_manager,
+            drm_psshs,
+            preference=self.drm_preference,
+            license_url=self.license_url,
+            license_headers=self.license_headers,
+            key=self.key,
+            license_data=self.license_data,
+            license_certificate=self.license_certificate,
+            license_request_fn=self.license_request_fn,
+            fairplay=True,
+            swallow_errors=True,
+            height=None if streams is None else selected_video_height(streams),
+        )
 
     def _collect_embedded_cc(self, streams: list) -> list:
         """Find EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS renditions (CEA-608/708 baked into the video elementary stream, no separate playlist"""
@@ -374,15 +349,17 @@ class HLS_Downloader(BaseDownloader):
             lang = getattr(s, "resolved_language", "") or getattr(s, "language", "") or "und"
             console.print(f"\n[cyan]Found CC in manifest for [red]{lang}[cyan], trying extraction...")
             srt_path = os.path.join(self.output_dir, f"{self.filename_base}.{lang}_cc.srt")
-            result = extract_embedded_cc(video_path, srt_path)
+            result = extract_embedded_cc(video_path, srt_path, getattr(s, "instream_id", None))
             if result:
                 console.print(f"[yellow]    Extracted embedded CC subtitle: [green]{lang}")
+                tag = f"{lang}_cc"
                 subtitle_tracks.append(
                     {
                         "path": result,
-                        "name": f"{lang}_cc",
-                        "language": lang,
+                        "name": tag,
+                        "language": tag,
                         "size": os.path.getsize(result),
+                        **subtitle_flags(tag),
                     }
                 )
             else:
@@ -395,27 +372,26 @@ class HLS_Downloader(BaseDownloader):
         Execute the full HLS download pipeline.
         Returns ``(output_path, cancelled)`` — cancelled=True means abort.
         """
+        if not self.m3u8_url and not self.m3u8_content:
+            logger.error("HLS_Downloader.start called without manifest URL/content")
+            return DownloadResult(None, False, "No HLS manifest URL (source unavailable)")
+
         precheck = self._precheck(self.m3u8_url)
         if precheck is not None:
             return precheck
 
-        self.media_downloader = MediaDownloader(
-            url=self.m3u8_url,
-            output_dir=self.output_dir,
-            filename=self.filename_base,
-            headers=self.headers,
-            manifest_refresh_fn=self.manifest_refresh_fn,
-            cookies=self.cookies,
-            download_id=self.download_id,
-            site_name=self.site_name,
-            max_segments=self.max_segments,
-            max_time=self.max_time,
-            manifest_content=self.m3u8_content,
-            manifest_protocol="hls",
+        self.media_downloader = self._new_media_downloader(
+            self.m3u8_url,
+            self.headers,
+            self.m3u8_content,
+            "hls",
             has_drm=self.has_drm,
+            ad_decision_fn=self.ad_decision_fn,
         )
         self.media_downloader.other_tracks = self.other_tracks
-        self.media_downloader.custom_filters = self.custom_filters
+        self.media_downloader.custom_filters = {
+            **(self.custom_filters or {}), "embedded_audio_language": self.embedded_audio_language,
+        }
         self.media_downloader.display_selected_only = self.display_selected_only
         self.media_downloader.hls_enc_override = self.hls_enc_override
         other_videos, other_audios, other_subtitles = split_other_tracks(self.other_tracks)
@@ -429,17 +405,16 @@ class HLS_Downloader(BaseDownloader):
         if self.chapters:
             logger.info(f"Adding {len(self.chapters)} external chapter(s).")
 
-        if self.download_id:
-            download_tracker.update_status(self.download_id, "Parsing HLS ...")
+        self._update_status("Parsing HLS ...")
 
         streams = self.media_downloader.parse_stream(show_table=context_tracker.should_print and not context_tracker.hide_manifest_info)
 
-        if getattr(self.media_downloader, "no_match_skip", False):
-            console.print("[yellow]Skipping — no track matched the requested video/audio/subtitle filter (-sv/-sa/-ss).")
-            return DownloadResult(self.output_path, False, None)
+        no_match = self._no_match_result()
+        if no_match is not None:
+            return no_match
 
         self._embedded_cc_streams = self._collect_embedded_cc(streams)
-        if not self._embedded_cc_streams:
+        if not self._embedded_cc_streams and not self.embedded_audio_language:
             # The streaming-mux fast path builds a plain ffmpeg command with no
             # per-input filtering -- embedded CEA-608/708 captions need the
             # extraction step _join_media_ffmpeg() does, so skip the fast path
@@ -461,10 +436,11 @@ class HLS_Downloader(BaseDownloader):
 
         # Vault/CDM resolution runs whenever DRM is detected
         if is_protected or self.key or self.license_request_fn:
-            keys = self._fetch_keys(drm_psshs)
+            keys = self._fetch_keys(drm_psshs, streams)
 
             if keys:
                 self.media_downloader.set_key(keys)
+                self._attach_key_fallback(drm_psshs)
             elif is_protected:
                 console.print("[red]Warning: DRM detected but no decryption keys found")
         else:
@@ -472,23 +448,30 @@ class HLS_Downloader(BaseDownloader):
 
         # ── Download ──────────────────────────────────────────────────────────
         self._log_tracks_json(streams, keys, self.m3u8_url)
-        if SKIP_DOWNLOAD:
-            if DELAY_SS > 0:
-                console.print(f"\n[yellow]Skipping download as per configuration and sleeping {DELAY_SS} seconds...")
-                time.sleep(DELAY_SS)
-            return DownloadResult(self.output_path, False, None)
+        if SKIP_DOWNLOAD or context_tracker.capture_keys is not None or context_tracker.export_file is not None:
+            return self._skip_download_result()
 
-        try:
-            self.media_players = MediaPlayers(self.output_dir)
-            self.media_players.create()
-        except Exception:
-            pass
+        self._create_media_players()
 
-        if self.download_id:
-            download_tracker.update_status(self.download_id, "Downloading ...")
+        self._update_status("Downloading ...")
         print()
 
         status = self.media_downloader.start_download()
 
         # ── Guards → merge → finalize (shared tail)
         return self._finish_from_status(status)
+
+    def _merge_files(self, status: dict) -> str | None:
+        merged = super()._merge_files(status)
+        required = getattr(self, "required_audio_languages", None) or []
+        if merged and required:
+            from VibraVid.core.muxing.helper.video import get_media_metadata
+            from VibraVid.core.utils.audio_selection import matches_audio_language
+            actual = [
+                track.get("language_bcp47") or track.get("language")
+                for track in get_media_metadata(merged).get("audio_tracks") or []
+            ]
+            if not actual or any(not matches_audio_language(actual, language) for language in required):
+                self.error = "The final file does not contain every requested available audio track"
+                return None
+        return merged

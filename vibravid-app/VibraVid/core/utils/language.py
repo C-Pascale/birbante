@@ -12,14 +12,14 @@ _SUBTITLE_FLAG_WORDS = (
 LANGUAGES: dict[str, dict] = {
     "ita": {"iso1": "it", "bcp47": "it-IT", "display": "Italian", "aliases": ["italiano"]},
     "eng": {"iso1": "en", "bcp47": "en-US", "display": "English", "aliases": ["inglese"]},
-    "jpn": {"iso1": "ja", "bcp47": "ja-JP", "display": "Japanese", "aliases": ["giapponese"]},
+    "jpn": {"iso1": "ja", "bcp47": "ja-JP", "display": "Japanese", "aliases": ["jap", "jp", "japanese", "giapponese"]},
     "deu": {"iso1": "de", "bcp47": "de-DE", "display": "German", "aliases": ["ger", "german", "tedesco", "deutsch"]},
     "fra": {"iso1": "fr", "bcp47": "fr-FR", "display": "French", "aliases": ["fre", "french", "francese", "francais"]},
-    "spa": {"iso1": "es", "bcp47": "es-419", "display": "Spanish", "aliases": ["spanish", "spagnolo", "espanol"]},
-    "por": {"iso1": "pt", "bcp47": "pt-BR", "display": "Portuguese", "aliases": ["portuguese", "portoghese"]},
+    "spa": {"iso1": "es", "bcp47": "es-419", "display": "Spanish", "aliases": ["esp", "sp", "spanish", "spagnolo", "espanol"]},
+    "por": {"iso1": "pt", "bcp47": "pt-BR", "display": "Portuguese", "aliases": ["ptb", "portuguese", "portoghese"]},
     "rus": {"iso1": "ru", "bcp47": "ru-RU", "display": "Russian", "aliases": ["russian", "russo"]},
     "ara": {"iso1": "ar", "bcp47": "ar-SA", "display": "Arabic", "aliases": ["arabic", "arabo"]},
-    "zho": {"iso1": "zh", "bcp47": "zh-CN", "display": "Chinese", "aliases": ["chi", "chinese", "cinese", "mandarin"]},
+    "zho": {"iso1": "zh", "bcp47": "zh-CN", "display": "Chinese", "aliases": ["chi", "cn", "chn", "chinese", "cinese", "mandarin"]},
     "kor": {"iso1": "ko", "bcp47": "ko-KR", "display": "Korean", "aliases": ["korean", "coreano"]},
     "hin": {"iso1": "hi", "bcp47": "hi-IN", "display": "Hindi", "aliases": ["hindi"]},
     "tur": {"iso1": "tr", "bcp47": "tr-TR", "display": "Turkish", "aliases": ["turkish", "turco"]},
@@ -28,12 +28,12 @@ LANGUAGES: dict[str, dict] = {
     "swe": {"iso1": "sv", "bcp47": "sv-SE", "display": "Swedish", "aliases": ["swedish", "svedese"]},
     "fin": {"iso1": "fi", "bcp47": "fi-FI", "display": "Finnish", "aliases": ["finnish", "finlandese"]},
     "nor": {"iso1": "nb", "bcp47": "nb-NO", "display": "Norwegian", "aliases": ["no", "nob", "norwegian", "norvegese"]},
-    "dan": {"iso1": "da", "bcp47": "da-DK", "display": "Danish", "aliases": ["danish", "danese"]},
+    "dan": {"iso1": "da", "bcp47": "da-DK", "display": "Danish", "aliases": ["dk", "danish", "danese"]},
     "cat": {"iso1": "ca", "bcp47": "ca-ES", "display": "Catalan", "aliases": ["catalan", "catala"]},
     "ron": {"iso1": "ro", "bcp47": "ro-RO", "display": "Romanian", "aliases": ["rum", "romanian", "rumeno"]},
-    "ces": {"iso1": "cs", "bcp47": "cs-CZ", "display": "Czech", "aliases": ["cze", "czech", "ceco"]},
+    "ces": {"iso1": "cs", "bcp47": "cs-CZ", "display": "Czech", "aliases": ["cze", "cz", "czech", "ceco"]},
     "hun": {"iso1": "hu", "bcp47": "hu-HU", "display": "Hungarian", "aliases": ["hungarian", "ungherese"]},
-    "ell": {"iso1": "el", "bcp47": "el-GR", "display": "Greek", "aliases": ["gre", "greek", "greco"]},
+    "ell": {"iso1": "el", "bcp47": "el-GR", "display": "Greek", "aliases": ["gre", "gr", "greek", "greco"]},
     "heb": {"iso1": "he", "bcp47": "he-IL", "display": "Hebrew", "aliases": ["hebrew", "ebraico"]},
     "tha": {"iso1": "th", "bcp47": "th-TH", "display": "Thai", "aliases": ["thai", "tailandese"]},
     "tam": {"iso1": "ta", "bcp47": "ta-IN", "display": "Tamil", "aliases": ["tamil"]},
@@ -47,7 +47,7 @@ LANGUAGES: dict[str, dict] = {
     "vie": {"iso1": "vi", "bcp47": "vi-VN", "display": "Vietnamese", "aliases": ["vietnamese", "vietnamita"]},
     "ind": {"iso1": "id", "bcp47": "id-ID", "display": "Indonesian", "aliases": ["indonesian", "indonesiano"]},
     "msa": {"iso1": "ms", "bcp47": "ms-MY", "display": "Malay", "aliases": ["may", "malay", "malese"]},
-    "ukr": {"iso1": "uk", "bcp47": "uk-UA", "display": "Ukrainian", "aliases": ["ukrainian", "ucraino"]},
+    "ukr": {"iso1": "uk", "bcp47": "uk-UA", "display": "Ukrainian", "aliases": ["ua", "ukrainian", "ucraino"]},
     "slk": {"iso1": "sk", "bcp47": "sk-SK", "display": "Slovak", "aliases": ["slo", "slovak", "slovacco"]},
     "hrv": {"iso1": "hr", "bcp47": "hr-HR", "display": "Croatian", "aliases": ["scr", "croatian"]},
     "srp": {"iso1": "sr", "bcp47": "sr-RS", "display": "Serbian", "aliases": ["serbian", "serbo"]},
@@ -363,6 +363,12 @@ def resolve_iso639_2(lang: str) -> str:
     return _ALIAS_TO_ISO3.get(token, "und")
 
 
+def canonical_iso639_2(lang: str) -> str:
+    """Like resolve_iso639_2 but also folds 3-letter aliases (fre, ger, jap) onto the canonical code, for matching only."""
+    raw = (lang or "").strip().lower()
+    return _ALIAS_TO_ISO3.get(raw) or resolve_iso639_2(raw)
+
+
 def resolve_iso639_1(lang: str) -> str:
     """Convert a language code or name to an ISO 639-1 (2-letter) code, e.g. "it"."""
     raw = (lang or "").strip().lower()
@@ -387,10 +393,10 @@ def resolve_iso639_1(lang: str) -> str:
 
 
 def extract_lang_and_flags(lang_raw: str, track_info: dict = None):
-    """Split a raw language string like ``en-us_cc`` into (base_lang, flags_set)."""
+    """Split a raw language string like ``en-us_cc`` or ``en-us.[CC]`` into (base_lang, flags_set)."""
     import re as _re
 
-    parts = _re.split(r"[-_]", lang_raw or "")
+    parts = _re.split(r"[-_.]", lang_raw or "")
     flags = set()
     clean = []
 
@@ -404,11 +410,15 @@ def extract_lang_and_flags(lang_raw: str, track_info: dict = None):
         if track_info.get("default"):
             flags.add("default")
 
-    for p in parts:
-        if p.lower() in _SUBTITLE_FLAG_WORDS:
-            flags.add(p.lower())
+    for n, p in enumerate(parts):
+        token = p.strip("[]").lower()
+        
+        # "hi" is also the code of Hindi: as the first token it is the language, not "hearing impaired".
+        if token in _SUBTITLE_FLAG_WORDS and not (n == 0 and token == "hi"):
+            flags.add(token)
         else:
             clean.append(p)
+
     return "-".join(clean), flags
 
 
@@ -432,3 +442,27 @@ def language_variants(lang_raw: str) -> dict[str, str]:
         "language_iso2": resolve_iso639_1(base),
         "language_iso3": resolve_iso639_2(base),
     }
+
+
+def track_language_and_flags(track) -> tuple[str, set[str]]:
+    """Language tag (``it-it``) and flags (``forced``, ``sdh``, ``cc``) of an audio or subtitle track: a dict (the ones ``_build_status`` lists, or an external track) or a manifest stream."""
+    get = track.get if isinstance(track, dict) else (lambda key, default=None: getattr(track, key, default))
+    raw = str(get("lang") or get("resolved_language") or get("language") or get("name") or "und")
+    return extract_lang_and_flags(raw, {"forced": get("forced"), "sdh": get("sdh") or get("is_sdh"), "cc": get("cc") or get("is_cc")})
+
+
+def track_title_and_iso_lang(track) -> tuple[str, str]:
+    """Title and ISO 639-2 code written for an audio or subtitle track: the language's display name plus ``[Forced]`` and ``[SDH]`` / ``[CC]``, e.g. ``Italian [Forced]``.
+
+    This is the only place that names a track: join_media (ffmpeg and mkvmerge), the streaming mux and the chunks pipe all call it, so they write the same title and language.
+    """
+    base, flags = track_language_and_flags(track)
+
+    labels = []
+    if "forced" in flags:
+        labels.append("[Forced]")
+    if "sdh" in flags:
+        labels.append("[SDH]")
+    elif "cc" in flags or "hi" in flags:
+        labels.append("[CC]")
+    return " ".join([resolve_language_display_name(base), *labels]).strip(), resolve_iso639_2(base)

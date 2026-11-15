@@ -10,25 +10,26 @@ from pathlib import Path
 from typing import Any
 
 from mutagen.mp4 import MP4, MP4Cover
-from rich.console import Console
 
+from VibraVid.core.ui.bar_manager import console
 from VibraVid.core.ui.tracker import context_tracker
 from VibraVid.core.utils.language import (
     resolve_ietf,
-    resolve_iso639_2,
-    resolve_language_display_name,
+    track_title_and_iso_lang,
 )
 from VibraVid.setup import binary_paths, get_ffmpeg_path, get_mkvmerge_path
 from VibraVid.utils import config_manager, internet_manager
-from VibraVid.utils.image_cache import get_cached_tmdb_image
+from VibraVid.utils.media.image_cache import get_cached_tmdb_image
 
 from .capture import capture_ffmpeg_real_time
 from .helper.audio import (
-    check_duration_v_a,
     detect_audio_offset,
     get_video_duration,
     has_audio,
     has_unsupported_ffmpeg_audio_codec,
+)
+from .helper.chapters import (
+    clamp_chapters as _clamp_chapters,
 )
 from .helper.chapters import (
     dedupe_chapters as _dedupe_chapters,
@@ -45,36 +46,45 @@ from .helper.chapters import (
 from .helper.chapters import (
     write_ogm_chapters as _write_ogm_chapters,
 )
+from .helper.font_embed import (
+    collect_font_attachments,
+    ffmpeg_attach_args,
+    mkvmerge_attach_args,
+)
 from .helper.sub import (
     SubtitleDispositionInfo,
     build_subtitle_disposition_args,
     convert_subtitle,
     extract_vtt_from_wvtt_mp4,
+    find_default_subtitle,
+    get_configured_disposition_language,
     get_subtitle_duration,
     trim_subtitle_to_duration,
 )
-from .helper.sub import (
-    disposition_lang_matches as _disposition_lang_matches,
-)
 from .helper.video import (
+    audio_editlist_args,
     convert_ts_to_mp4,
     detect_ts_timestamp_issues,
+    get_media_metadata,
     get_stream_codecs,
     is_mpegts_file,
     resolve_compatible_extension,
 )
+from .retag import build_container_tags
 
-console = Console()
 logger = logging.getLogger(__name__)
 
 USE_GPU = config_manager.config.get_bool("PROCESS", "use_gpu")
+EXTRACT_EMBEDDED_CC = config_manager.config.get_bool("DOWNLOAD", "extract_embedded_cc", default=False)
 FORCE_SUBTITLE = config_manager.config.get("PROCESS", "force_subtitle")
-SUBTITLE_DISPOSITION_LANGUAGE = config_manager.config.get("PROCESS", "subtitle_disposition_language")
-if isinstance(SUBTITLE_DISPOSITION_LANGUAGE, list):
-    SUBTITLE_DISPOSITION_LANGUAGE = SUBTITLE_DISPOSITION_LANGUAGE[0] if SUBTITLE_DISPOSITION_LANGUAGE else ""
+SUBTITLE_DISPOSITION_LANGUAGE = get_configured_disposition_language()
 
 _GPU_TYPE_CACHE = None
 MUX_ENGINE = config_manager.config.get("PROCESS", "engine", default="ffmpeg").lower()
+
+# A video shorter than this share of every audio track (and by more than the gap) lost its tail
+_TRUNCATED_VIDEO_RATIO = 0.9
+_TRUNCATED_VIDEO_MIN_GAP = 60.0
 
 
 def _get_param_video() -> list:
@@ -87,81 +97,6 @@ def _get_param_audio() -> list:
 
 def _get_param_final() -> list:
     return config_manager.config.get_list("PROCESS", "param_final")
-
-
-def _get_audio_order() -> list:
-    return config_manager.config.get_list("PROCESS", "audio_order", default=[])
-
-
-def _get_subtitle_order() -> list:
-    return config_manager.config.get_list("PROCESS", "subtitle_order", default=[])
-
-
-def _normalize_lang_token(value: str) -> str:
-    raw = (value or "").strip().lower()
-    if not raw:
-        return ""
-
-    # Strip common subtitle flags to match entries such as "ita_forced" or "eng_cc".
-    for suffix in ("_forced", "_cc", "_sdh"):
-        if raw.endswith(suffix):
-            raw = raw[: -len(suffix)]
-            break
-
-    return raw.replace("_", "-")
-
-
-def _sort_tracks_by_order(
-    tracks: list[dict[str, Any]], order_config: list[str], lang_fields: list[str]
-) -> list[dict[str, Any]]:
-    if not tracks or not order_config:
-        return tracks
-
-    normalized_order: list[str] = []
-    for item in order_config:
-        token = _normalize_lang_token(str(item))
-        if token:
-            normalized_order.append(token)
-
-    if not normalized_order:
-        return tracks
-
-    for track in tracks:
-        logger.info(f"Track before sorting: {track}")
-
-    priority_map = {lang: idx for idx, lang in enumerate(normalized_order)}
-
-    def _rank(track: dict[str, Any]) -> int:
-        candidates: list[str] = []
-
-        for field in lang_fields:
-            field_val = track.get(field)
-            if field_val:
-                candidates.append(str(field_val))
-
-        for raw in candidates:
-            normalized = _normalize_lang_token(raw)
-            if normalized in priority_map:
-                return priority_map[normalized]
-
-            base = normalized.split("-", 1)[0]
-            if base in priority_map:
-                return priority_map[base]
-
-            iso_code = resolve_iso639_2(normalized)
-            if iso_code in priority_map:
-                return priority_map[iso_code]
-
-            if len(iso_code) == 3 and iso_code != "und":
-                iso_base = iso_code[:2]
-                if iso_base in priority_map:
-                    return priority_map[iso_base]
-
-        return len(priority_map) + 1
-
-    indexed = list(enumerate(tracks))
-    indexed.sort(key=lambda pair: (_rank(pair[1]), pair[0]))
-    return [track for _, track in indexed]
 
 
 def detect_gpu_device_type() -> str:
@@ -326,38 +261,8 @@ def _build_global_metadata_flags() -> list:
     Build FFmpeg ``-metadata key=value`` flags for the output container, sourcing data from ``context_tracker``.
     """
     flags: list = []
-    title = (context_tracker.title or "").strip()
-    media_type = (context_tracker.media_type or "").upper().strip()
-    season = context_tracker.season or 0
-    episode = context_tracker.episode or 0
-    episode_name = (context_tracker.episode_name or "").strip()
-    site_name = (context_tracker.site_name or "").strip()
-
-    is_episode = (
-        media_type in ("EPISODE", "TV", "SERIES", "SHOW", "SERIE", "OVA", "ONA", "TV SHORT", "SPECIAL")
-        or season > 0
-        or episode > 0
-    )
-    if is_episode:
-        ep_title = episode_name or title
-        if ep_title:
-            flags += ["-metadata", f"title={ep_title}"]
-        if title:
-            flags += ["-metadata", f"show={title}"]
-        if season:
-            flags += ["-metadata", f"season_number={season}"]
-        if episode:
-            flags += ["-metadata", f"episode_sort={episode}"]
-        if episode_name:
-            flags += ["-metadata", f"episode_id={episode_name}"]
-    else:
-        if title:
-            flags += ["-metadata", f"title={title}"]
-
-    if site_name:
-        flags += ["-metadata", f"comment={site_name}"]
-
-    flags += ["-metadata", "encoder=VibraVid"]
+    for key, value in build_container_tags().items():
+        flags += ["-metadata", f"{key}={value}"]
     return flags
 
 
@@ -365,10 +270,6 @@ def _mkvmerge_lang_flag(track: dict[str, Any], default: str = "und") -> str:
     """mkverge store the language in the IETF format (e.g. es-419) rather than ISO 639-2 (e.g. spa)."""
     raw = track.get("language") or track.get("name") or track.get("lang") or default
     return resolve_ietf(str(raw))
-
-
-def _mkvmerge_track_name(track: dict[str, Any]) -> str:
-    return track.get("name") or track.get("language") or track.get("lang") or ""
 
 
 def _mkvmerge_add_track(
@@ -394,6 +295,35 @@ def _mkvmerge_add_track(
         args += ["--audio-tracks", "0", "--no-video", "--no-subtitles", path]
     else:
         args += ["--subtitle-tracks", "0", "--no-video", "--no-audio", path]
+    return args
+
+
+def video_track_name(video_path: str, hybrid: bool = False, quality: str = "") -> str:
+    """Title of the video track in the final file: its resolution (e.g. ``1080p``), plus ``(HYBRID)`` for a DV + HDR10 mux."""
+    quality = quality or get_media_metadata(video_path).get("quality", "")
+    return " ".join(part for part in (quality, "(HYBRID)" if hybrid else "") if part)
+
+
+def mkvmerge_subtitle_args(subtitle_tracks: list[dict[str, Any]]) -> list[str]:
+    """mkvmerge args appending every subtitle track, with language, forced / hearing-impaired flags and the configured default."""
+    args: list[str] = []
+    infos = [SubtitleDispositionInfo.from_track(s) for s in subtitle_tracks]
+    default_idx = find_default_subtitle(infos, SUBTITLE_DISPOSITION_LANGUAGE)  # none by default
+    for idx, (subtitle, info) in enumerate(zip(subtitle_tracks, infos, strict=True)):
+        sub_path = subtitle["path"]
+        sub_ext = os.path.splitext(sub_path)[1].lower().lstrip(".")
+        lang_display = subtitle.get("lang", subtitle.get("language", "unknown"))
+        lang_iso = resolve_ietf(lang_display)  # mkvmerge language-ietf: keep region, strip flags
+        console.print(f"[yellow]    - [cyan]Subtitle lang [red]{lang_display}.{sub_ext}")
+
+        is_default = idx == default_idx
+        if is_default:
+            console.print(f"[yellow]    Setting disposition: [red]{lang_display}")
+
+        args += _mkvmerge_add_track(
+            "subtitle", sub_path, lang_iso, track_title_and_iso_lang(subtitle)[0],
+            default=is_default, forced=info.is_forced, hearing_impaired=info.is_hearing_impaired,
+        )
     return args
 
 
@@ -434,6 +364,27 @@ def _format_timestamp(seconds) -> str:
     return internet_manager.format_time(seconds, add_hours=True)
 
 
+def prepare_chapters(chapters: list, duration: float | None, temp_dir: str | None = None) -> list:
+    """Sort, dedupe and clamp *chapters* to the media *duration*, start them at 0:00 and persist the ``chapters.txt`` sidecar in *temp_dir*."""
+    chapters = _dedupe_chapters(_sort_chapters(_clamp_chapters(chapters, duration)))
+    if chapters[0]["seconds"] > 0:
+        chapters = [{"name": "Intro", "seconds": 0}] + chapters
+    _persist_chapters_file(chapters, temp_dir)
+    return chapters
+
+
+def mkvmerge_chapters_args(chapters: list | None) -> tuple[list[str], str | None]:
+    """``(["--chapters", file], file)`` for mkvmerge, or ``([], None)`` without chapters; the caller deletes the file."""
+    if not chapters:
+        return [], None
+    chapter_file = _write_ogm_chapters(chapters)
+    logger.info(f"Adding {len(chapters)} chapter(s) inline...")
+    console.print(f"[cyan]\nMerging [red]{len(chapters)} [cyan]chapter(s)...")
+    for chapter in chapters:
+        console.print(f"[yellow]    - [red]{_format_timestamp(chapter['seconds'])}[cyan]: [red]{chapter.get('name', '')}")
+    return ["--chapters", chapter_file], chapter_file
+
+
 def inject_chapters(file_path: str, chapters: list | None = None, temp_dir: str | None = None):
     """
     Injects chapters into an already-muxed file.
@@ -450,11 +401,8 @@ def inject_chapters(file_path: str, chapters: list | None = None, temp_dir: str 
     if not chapters:
         return file_path, {}
 
-    chapters = _sort_chapters(chapters)
-    if chapters[0]["seconds"] > 0:
-        chapters = [{"name": "Intro", "seconds": 0}] + chapters
-
-    _persist_chapters_file(chapters, temp_dir)
+    total_duration = get_video_duration(file_path)
+    chapters = prepare_chapters(chapters, total_duration, temp_dir)
 
     logger.info(f"Injecting {len(chapters)} chapter(s) as final mux step")
     console.print(f"[cyan]\nInject [red]{len(chapters)} [cyan]chapter(s)...")
@@ -468,11 +416,10 @@ def inject_chapters(file_path: str, chapters: list | None = None, temp_dir: str 
         chapter_file = _write_ogm_chapters(chapters)
         cmd = [get_mkvmerge_path(), "-o", tmp_out, "--chapters", chapter_file, file_path]
         logger.info(f"Running chapter injection (mkvmerge) command: {' '.join(cmd)}")
-        total_duration = get_video_duration(file_path)
         print("")
         result_json = capture_ffmpeg_real_time(cmd, "[yellow]MKVMERGE [cyan]Add chapters", total_duration)
     else:
-        chapter_file = _write_ffmetadata_chapters(chapters)
+        chapter_file = _write_ffmetadata_chapters(chapters, total_duration)
         ffmpeg_cmd = [get_ffmpeg_path()]
         if is_mpegts_file(file_path):
             ffmpeg_cmd += ["-f", "mpegts"]
@@ -495,7 +442,6 @@ def inject_chapters(file_path: str, chapters: list | None = None, temp_dir: str 
         ]
 
         logger.info(f"Running chapter injection (ffmpeg) command: {' '.join(ffmpeg_cmd)}")
-        total_duration = get_video_duration(file_path)
         result_json = capture_ffmpeg_real_time(ffmpeg_cmd, "[yellow]FFMPEG [cyan]Add chapters", total_duration)
         if context_tracker.should_print:
             print()
@@ -583,15 +529,17 @@ def embed_poster(file_path: str, image_url: str | None = None):
             print("")
             result_json = capture_ffmpeg_real_time(cmd, "[yellow]MKVMERGE [cyan]Embed poster", total_duration)
         else:
+            # `-map 0` keeps the attachments already in the file (embedded fonts): tag only the new cover stream, never all `t` streams
+            existing_attachments = sum(1 for s in (get_stream_codecs(file_path) or []) if s.get("codec_type") == "attachment")
             cmd = [
                 get_ffmpeg_path(),
                 "-i",
                 file_path,
                 "-attach",
                 tmp_cover_path,
-                "-metadata:s:t",
+                f"-metadata:s:t:{existing_attachments}",
                 "mimetype=image/jpeg",
-                "-metadata:s:t",
+                f"-metadata:s:t:{existing_attachments}",
                 "filename=cover.jpg",
                 "-map",
                 "0",
@@ -621,6 +569,80 @@ def embed_poster(file_path: str, image_url: str | None = None):
     return file_path, result_json
 
 
+def audio_sync(
+    video_duration: float | None, audio_paths: list[str], names: list[str], limit_duration_diff: float = 3
+) -> tuple[list[float], bool]:
+    """``(offset in seconds of each audio, cut_to_video)``: a track more than *limit_duration_diff* seconds off the video asks for the output to be cut to the video, and one that differs that much from the first audio is cross-correlated against it to find its offset. join_media and the streaming mux (whose video is not a file yet: its duration is the manifest's) both call this."""
+    offsets: list[float] = []
+    cut_to_video = False
+    reference_audio: str | None = None
+    reference_duration: float | None = None
+
+    for audio_path, audio_lang in zip(audio_paths, names, strict=True):
+        audio_duration = get_video_duration(audio_path)
+        if audio_duration is None:
+            offsets.append(0.0)
+            continue
+
+        diff = abs(video_duration - audio_duration) if video_duration else 0.0
+        diff_sec = round((video_duration or 0.0) - audio_duration)
+        diff_str = f"+{diff_sec}s" if diff_sec >= 0 else f"{diff_sec}s"
+        console.print(f"[yellow]    - [cyan]Audio lang [red]{audio_lang}, [cyan]Video: [red]{round(video_duration or 0.0)}s, [cyan]Diff: [red]{diff_str}")
+
+        if diff > limit_duration_diff:
+            logger.warning(f"Duration difference for '{audio_lang}' exceeds limit ({diff:.2f}s > {limit_duration_diff}s). This track will be included with -shortest, but consider fixing the source files.")
+            shortest_dur = round(min(video_duration or 0.0, audio_duration))
+            console.print(f"[yellow]      -> [cyan]shortest will be applied: output trimmed to ~{shortest_dur}s")
+            cut_to_video = True
+
+        if reference_audio is None:
+            reference_audio = audio_path
+            reference_duration = audio_duration
+            offsets.append(0.0)
+            logger.info(f"Audio offset reference track: {audio_lang}")
+            continue
+
+        dur_gap = abs(audio_duration - reference_duration) if reference_duration is not None else 0.0
+        if dur_gap <= limit_duration_diff:
+            logger.info(f"Skipping offset detection for '{audio_lang}': duration matches reference (gap {dur_gap:.2f}s <= {limit_duration_diff}s).")
+            offsets.append(0.0)
+            continue
+
+        offset = detect_audio_offset(reference_audio, audio_path)
+        if offset is None:
+            logger.warning(f"Offset detection failed for '{audio_lang}'.")
+            offsets.append(0.0)
+            continue
+
+        offsets.append(offset)
+        if abs(offset) >= 0.05:
+            direction = "Late" if offset > 0 else "Early"
+            console.print(f"[yellow]    OFFSET [cyan]{audio_lang}: [red]{offset:+.3f}s [cyan]({direction})")
+
+    return offsets, cut_to_video
+
+
+_OFFSET_THR = 0.05
+
+
+def audio_offset_args(offset_sec: float, name: str | None = None) -> list[str]:
+    """The ffmpeg input option that cancels an audio's detected offset (before its ``-i``). ``offset_sec`` is how late the track is against the reference (``detect_audio_offset``): a late one loses its head with ``-ss``, an early one is delayed with ``-itsoffset``."""
+    if offset_sec > _OFFSET_THR:
+        logger.info(f"Applying -ss {offset_sec:.3f} to '{name}'")
+        return ["-ss", f"{offset_sec:.3f}"]
+    if offset_sec < -_OFFSET_THR:
+        logger.info(f"Applying -itsoffset {abs(offset_sec):.3f} to '{name}'")
+        return ["-itsoffset", f"{abs(offset_sec):.3f}"]
+    return []
+
+
+def cut_to_video_args(video_duration: float | None) -> list[str]:
+    """The ffmpeg output options that cut every track to the video: ``-t`` its duration, or ``-shortest`` when that is unknown."""
+    if video_duration and video_duration > 0:
+        return ["-t", f"{video_duration:.3f}", "-strict", "experimental"]
+    return ["-shortest", "-strict", "experimental"]
+
+
 def _prepare_audio_tracks(
     video_path: str, audio_tracks: list[dict[str, str]], limit_duration_diff: float = 3
 ) -> tuple[list[dict[str, str]], bool]:
@@ -631,11 +653,6 @@ def _prepare_audio_tracks(
         tuple: (valid_audio_tracks, use_shortest)
     """
     use_shortest = False
-
-    audio_order = _get_audio_order()
-    if audio_order:
-        audio_tracks = _sort_tracks_by_order(audio_tracks, audio_order, ["language", "name", "lang"])
-        logger.info(f"Applying configured audio order: {audio_order}")
 
     # Check and convert audio tracks if TS with issues
     temp_audio_paths = []
@@ -666,46 +683,9 @@ def _prepare_audio_tracks(
         logger.warning("_prepare_audio_tracks: no valid audio tracks remaining after duration check.")
         return [], False
 
-    # Check duration differences
-    reference_audio: str | None = None
-    reference_duration: float | None = None
-
-    for audio_track in audio_tracks:
-        audio_path = audio_track.get("path")
-        audio_lang = audio_track.get("name", "unknown")
-
-        _, diff, video_duration, audio_duration = check_duration_v_a(video_path, audio_path)
-        diff_sec = round(video_duration - audio_duration)
-        diff_str = f"+{diff_sec}s" if diff_sec >= 0 else f"{diff_sec}s"
-        console.print(f"[yellow]    - [cyan]Audio lang [red]{audio_lang}, [cyan]Video: [red]{round(video_duration)}s, [cyan]Diff: [red]{diff_str}")
-
-        if diff > limit_duration_diff:
-            logger.warning(f"Duration difference for '{audio_lang}' exceeds limit ({diff:.2f}s > {limit_duration_diff}s). This track will be included with -shortest, but consider fixing the source files.")
-            shortest_dur = round(min(video_duration, audio_duration))
-            console.print(f"[yellow]      -> [cyan]shortest will be applied: output trimmed to ~{shortest_dur}s")
-            use_shortest = True
-
-        if reference_audio is None:
-            reference_audio = audio_path
-            reference_duration = audio_duration
-            audio_track["_offset_sec"] = 0.0
-            logger.info(f"Audio offset reference track: {audio_lang}")
-        else:
-            dur_gap = abs(audio_duration - reference_duration) if reference_duration is not None else 0.0
-            if dur_gap <= limit_duration_diff:
-                logger.info(f"Skipping offset detection for '{audio_lang}': duration matches reference (gap {dur_gap:.2f}s <= {limit_duration_diff}s).")
-                audio_track["_offset_sec"] = 0.0
-                continue
-
-            offset = detect_audio_offset(reference_audio, audio_path)
-            if offset is None:
-                logger.warning(f"Offset detection failed for '{audio_lang}'.")
-                audio_track["_offset_sec"] = 0.0
-            else:
-                audio_track["_offset_sec"] = offset
-                if abs(offset) >= 0.05:
-                    direction = "Early" if offset > 0 else "Late"
-                    console.print(f"[yellow]    OFFSET [cyan]{audio_lang}: [red]{offset:+.3f}s [cyan]({direction})")
+    offsets, use_shortest = audio_sync(get_video_duration(video_path), [t.get("path") for t in audio_tracks], [t.get("name", "unknown") for t in audio_tracks], limit_duration_diff)
+    for audio_track, offset in zip(audio_tracks, offsets, strict=True):
+        audio_track["_offset_sec"] = offset
 
     return audio_tracks, use_shortest
 
@@ -720,10 +700,6 @@ def _prepare_subtitle_tracks(
         list: the processed subtitle tracks (empty list if none survive preprocessing).
     """
     video_duration = get_video_duration(video_path)
-    subtitle_order = _get_subtitle_order()
-    if subtitle_order:
-        subtitles_list = _sort_tracks_by_order(subtitles_list, subtitle_order, ["language", "lang", "name"])
-        logger.info(f"Applying configured subtitle order: {subtitle_order}")
 
     # De-duplicate by resolved path (guards against any upstream double-add)
     seen_paths: set = set()
@@ -759,7 +735,7 @@ def _prepare_subtitle_tracks(
         corrected_path = convert_subtitle(original_path, FORCE_SUBTITLE)
         if not corrected_path:
             logger.warning(f"join_subtitles: conversion failed for '{os.path.basename(original_path)}', skipping (raw file is not mux-safe)")
-            console.print(f"[red]    Skipping subtitle (conversion failed): [yellow]{os.path.basename(original_path)}")
+            console.print(f"[yellow]    Skipping subtitle (no usable captions): {os.path.basename(original_path)}")
             continue
         sub = dict(subtitle)
         sub["path"] = corrected_path
@@ -813,30 +789,91 @@ def join_media(
     if audio_tracks:
         console.print(f"[cyan]\nMerging [red]{len(audio_tracks)} [cyan]audio track(s)...")
         audio_tracks, use_shortest = _prepare_audio_tracks(video_path, audio_tracks, limit_duration_diff)
-    
+
+        truncated = _truncated_video_durations(video_path, audio_tracks)
+        if truncated:
+            return _reject_truncated_video(video_path, *truncated)
+
     if subtitle_tracks:
         console.print(f"[cyan]\nMerging [red]{len(subtitle_tracks)} [cyan]subtitle track(s)...")
         subtitle_tracks = _prepare_subtitle_tracks(video_path, subtitle_tracks, limit_duration_diff)
 
     if chapters:
-        chapters = _dedupe_chapters(_sort_chapters(chapters))
-        if chapters[0]["seconds"] > 0:
-            chapters = [{"name": "Intro", "seconds": 0}] + chapters
-        _persist_chapters_file(chapters, os.path.dirname(video_path))
+        chapters = prepare_chapters(chapters, get_video_duration(video_path), os.path.dirname(video_path))
 
     if MUX_ENGINE != "mkvmerge" and get_mkvmerge_path() and has_unsupported_ffmpeg_audio_codec(audio_tracks):
         logger.warning("Audio track uses a codec ffmpeg's demuxer can't parse (e.g. DTS:X) -- using mkvmerge directly")
         base, _ = os.path.splitext(out_path)
         out_path = base + ".mkv"
-        return _join_media_mkvmerge(video_path, audio_tracks, subtitle_tracks, out_path, chapters)
+        merged, result_json = _join_media_mkvmerge(video_path, audio_tracks, subtitle_tracks, out_path, chapters)
+        return merged, _ensure_video_kept(video_path, merged, result_json)
 
     if MUX_ENGINE == "mkvmerge":
         base, _ = os.path.splitext(out_path)
         out_path = base + ".mkv"
-        return _join_media_mkvmerge(video_path, audio_tracks, subtitle_tracks, out_path, chapters)
+        merged, result_json = _join_media_mkvmerge(video_path, audio_tracks, subtitle_tracks, out_path, chapters)
+        return merged, _ensure_video_kept(video_path, merged, result_json)
 
     out_path = _apply_compatible_extension(video_path, out_path)
-    return _join_media_ffmpeg(video_path, audio_tracks, subtitle_tracks, out_path, use_shortest, chapters, force_ts_fix)
+    merged, result_json = _join_media_ffmpeg(video_path, audio_tracks, subtitle_tracks, out_path, use_shortest, chapters, force_ts_fix)
+    return merged, _ensure_video_kept(video_path, merged, result_json)
+
+
+def _truncated_video_durations(video_path: str, audio_tracks: list[dict[str, str]]) -> tuple[float, float] | None:
+    """``(video, shortest audio)`` durations when every audio track runs well past the video (it lost its tail), None otherwise or when a duration is unknown."""
+    if not audio_tracks:
+        return None
+
+    video_duration = get_video_duration(video_path)
+    audio_durations = [get_video_duration(track.get("path")) for track in audio_tracks]
+    if not video_duration or not all(audio_durations):
+        return None
+
+    shortest_audio = min(audio_durations)
+    if shortest_audio - video_duration > _TRUNCATED_VIDEO_MIN_GAP and video_duration < shortest_audio * _TRUNCATED_VIDEO_RATIO:
+        return video_duration, shortest_audio
+    return None
+
+
+def _reject_truncated_video(video_path: str, video_duration: float, audio_duration: float) -> tuple[str, dict]:
+    """Refuse to mux a video that is much shorter than its audio: ``-t``/``-shortest`` would cut every track to the truncated length and report success."""
+    message = (
+        f"Video '{os.path.basename(video_path)}' lasts {video_duration:.0f}s but its audio lasts {audio_duration:.0f}s "
+        "-- the video merge was cut short, not muxing a truncated file; the temporary files are kept"
+    )
+    logger.error(message)
+    console.print(f"[red]{message}")
+    return "", {"exit_code": 1, "video_truncated": True}
+
+
+def _video_stream_state(path: str) -> bool | None:
+    """True/False: the file has/lacks a video stream; None when it can't be probed (never a reason to act)."""
+    try:
+        streams = get_stream_codecs(path)
+    except Exception:
+        return None
+    if not streams:
+        return None
+    return any(s.get("codec_type") == "video" for s in streams)
+
+
+def _ensure_video_kept(video_path: str, out_path: str, result_json: dict | None) -> dict | None:
+    """Ensure that the output file still has a video stream after muxing. If not, delete the output and return a flagged result."""
+    if _video_stream_state(video_path) is not True or _video_stream_state(out_path) is not False:
+        return result_json
+
+    message = f"Join Media lost the video track: '{os.path.basename(video_path)}' has one but '{os.path.basename(out_path)}' does not -- discarding the output, the temporary files are kept"
+    logger.error(message)
+    console.print(f"[red]{message}")
+    try:
+        os.remove(out_path)
+    except OSError:
+        pass
+    
+    flagged = dict(result_json or {})
+    flagged["exit_code"] = flagged.get("exit_code") or 1
+    flagged["video_missing"] = True
+    return flagged
 
 
 def _select_embedded_cc_streams(video_codecs: list[dict]) -> list[dict]:
@@ -907,7 +944,7 @@ def _join_media_ffmpeg(
 
     # Embedded CEA-608/708 closed captions ride inside the video elementary stream
     embedded_cc_streams: list[dict] = []
-    if output_ext == ".mp4":
+    if EXTRACT_EMBEDDED_CC and output_ext == ".mp4":
         video_codecs = get_stream_codecs(video_path)
         embedded_cc_streams = _select_embedded_cc_streams(video_codecs)
         if embedded_cc_streams:
@@ -918,22 +955,15 @@ def _join_media_ffmpeg(
         ffmpeg_cmd.extend(["-f", "mpegts"])
     ffmpeg_cmd.extend(["-i", video_path])
 
-    _OFFSET_THR = 0.05
     for audio_track in audio_tracks:
         audio_path = audio_track.get("path")
-        offset_sec = audio_track.get("_offset_sec", 0.0)
 
         if is_mpegts_file(audio_path):
             ffmpeg_cmd.extend(["-f", "mpegts"])
+        else:
+            ffmpeg_cmd.extend(audio_editlist_args(audio_path))
 
-        if offset_sec > _OFFSET_THR:
-            ffmpeg_cmd.extend(["-itsoffset", f"{offset_sec:.3f}"])
-            logger.info(f"Applying -itsoffset {offset_sec:.3f} to '{audio_track.get('name')}'")
-        elif offset_sec < -_OFFSET_THR:
-            ss_val = abs(offset_sec)
-            ffmpeg_cmd.extend(["-ss", f"{ss_val:.3f}"])
-            logger.info(f"Applying -ss {ss_val:.3f} to '{audio_track.get('name')}'")
-
+        ffmpeg_cmd.extend(audio_offset_args(audio_track.get("_offset_sec", 0.0), audio_track.get("name")))
         ffmpeg_cmd.extend(["-i", audio_path])
 
     for subtitle in subtitle_tracks:
@@ -942,12 +972,14 @@ def _join_media_ffmpeg(
     chapter_file = None
     chapter_input_idx = None
     if chapters:
-        chapter_file = _write_ffmetadata_chapters(chapters)
+        chapter_file = _write_ffmetadata_chapters(chapters, get_video_duration(video_path))
         chapter_input_idx = 1 + len(audio_tracks) + len(subtitle_tracks)
         ffmpeg_cmd += ["-f", "ffmetadata", "-i", chapter_file]
 
     # `?` makes the map optional so a hard-to-probe TS input (no readable stream info) doesn't abort option parsing with "Invalid argument".
     ffmpeg_cmd.extend(["-map", "0:v:0?"])
+    if video_name := video_track_name(video_path):
+        ffmpeg_cmd.extend(["-metadata:s:v:0", f"title={video_name}"])
     if not audio_tracks and has_audio(video_path):
         ffmpeg_cmd.extend(["-map", "0:a?"])
 
@@ -962,9 +994,7 @@ def _join_media_ffmpeg(
         ffmpeg_cmd.extend(["-map", f"0:s:{cc['sub_index']}"])
 
     for i, audio_track in enumerate(audio_tracks):
-        lang_source = audio_track.get("language") or audio_track.get("name", "unknown")
-        lang_code = resolve_iso639_2(lang_source)
-        track_title = audio_track.get("name") or resolve_language_display_name(lang_source)
+        track_title, lang_code = track_title_and_iso_lang(audio_track)
 
         ffmpeg_cmd.extend([f"-metadata:s:a:{i}", f"language={lang_code}"])
         ffmpeg_cmd.extend([f"-metadata:s:a:{i}", f"title={track_title}"])
@@ -973,42 +1003,33 @@ def _join_media_ffmpeg(
         # First (highest-priority) audio track is default; others reset to 0
         ffmpeg_cmd.extend([f"-disposition:a:{i}", "default" if i == 0 else "0"])
 
-    if output_ext == ".mp4":
-        subtitle_codec = "mov_text"
-    elif output_ext == ".mkv":
-        subtitle_codec = "srt"
-    else:
-        subtitle_codec = "copy"
-
-    _disposition_config_lang = (SUBTITLE_DISPOSITION_LANGUAGE or "").lower().strip()
+    subtitle_codec_args: list[str] = []
+    default_sub_idx = find_default_subtitle([SubtitleDispositionInfo.from_track(s) for s in subtitle_tracks], SUBTITLE_DISPOSITION_LANGUAGE)
     for idx, subtitle in enumerate(subtitle_tracks):
         sub_path = subtitle["path"]
         sub_ext = os.path.splitext(sub_path)[1].lower().lstrip(".")
         lang_display = subtitle.get("lang", subtitle.get("language", "unknown"))
-
-        # ISO 639-2: resolve_iso639_2 already strips _forced/_cc/_sdh via split("_")
-        # e.g. "ita_forced" -> "ita",  "en-US" -> "eng",  "ita" -> "ita"
-        lang_iso = resolve_iso639_2(lang_display)
+        sub_title, lang_iso = track_title_and_iso_lang(subtitle)  # e.g. "Italian [Forced]", "ita"
 
         console.print(f"[yellow]    - [cyan]Subtitle lang [red]{lang_display}.{sub_ext}")
-        if _disposition_config_lang and _disposition_lang_matches(subtitle.get("language", ""), _disposition_config_lang, subtitle):
+        if idx == default_sub_idx:
             console.print(f"[yellow]      Setting disposition: [red]{subtitle.get('language')}")
 
         if output_ext == ".mp4":
-            ffmpeg_cmd += [f"-c:s:{idx}", "mov_text"]
+            subtitle_codec_args += [f"-c:s:{idx}", "mov_text"]
         elif output_ext == ".mkv":
             if sub_ext in ("srt", "vtt"):
-                ffmpeg_cmd += [f"-c:s:{idx}", "srt"]
+                subtitle_codec_args += [f"-c:s:{idx}", "srt"]
             elif sub_ext in ("ass", "ssa"):
-                ffmpeg_cmd += [f"-c:s:{idx}", "ass"]
+                subtitle_codec_args += [f"-c:s:{idx}", "ass"]
             else:
-                ffmpeg_cmd += [f"-c:s:{idx}", "copy"]
+                subtitle_codec_args += [f"-c:s:{idx}", "copy"]
         else:
-            ffmpeg_cmd += [f"-c:s:{idx}", "copy"]
+            subtitle_codec_args += [f"-c:s:{idx}", "copy"]
 
-        ffmpeg_cmd += [f"-metadata:s:s:{idx}", f"title={lang_display}"]
+        ffmpeg_cmd += [f"-metadata:s:s:{idx}", f"title={sub_title}"]
         ffmpeg_cmd += [f"-metadata:s:s:{idx}", f"language={lang_iso}"]
-        ffmpeg_cmd += [f"-metadata:s:s:{idx}", f"handler_name={lang_display}"]
+        ffmpeg_cmd += [f"-metadata:s:s:{idx}", f"handler_name={sub_title}"]
 
     if embedded_cc_streams:
 
@@ -1017,10 +1038,9 @@ def _join_media_ffmpeg(
         for n, cc in enumerate(embedded_cc_streams):
             cc_idx = len(subtitle_tracks) + n
             cc_base = cc["language"] if cc["language"] and cc["language"] != "und" else audio_base
-            cc_lang_iso = resolve_iso639_2(cc_base)
-            cc_title = f"{cc_base}_cc"
+            cc_title, cc_lang_iso = track_title_and_iso_lang({"language": f"{cc_base}_cc"})
             console.print(f"[yellow]    - [cyan]Subtitle lang [red]{cc_title} [cyan](embedded {cc['codec_name']})")
-            ffmpeg_cmd += [f"-c:s:{cc_idx}", "mov_text"]
+            subtitle_codec_args += [f"-c:s:{cc_idx}", "mov_text"]
             ffmpeg_cmd += [f"-metadata:s:s:{cc_idx}", f"title={cc_title}"]
             ffmpeg_cmd += [f"-metadata:s:s:{cc_idx}", f"language={cc_lang_iso}"]
             ffmpeg_cmd += [f"-metadata:s:s:{cc_idx}", f"handler_name={cc_title}"]
@@ -1032,16 +1052,11 @@ def _join_media_ffmpeg(
             console.print(f"[yellow]    - [red]{_format_timestamp(chapter['seconds'])}[cyan]: [red]{chapter.get('name', '')}")
 
     add_encoding_params(ffmpeg_cmd)
-    if subtitle_tracks:
-        ffmpeg_cmd.extend(["-c:s", subtitle_codec])
+    ffmpeg_cmd.extend(subtitle_codec_args)
     _maybe_tag_hevc_for_mkv(ffmpeg_cmd, video_path, out_path, _is_video_copied())
 
     if use_shortest:
-        video_duration = get_video_duration(video_path)
-        if video_duration and video_duration > 0:
-            ffmpeg_cmd.extend(["-t", f"{video_duration:.3f}", "-strict", "experimental"])
-        else:
-            ffmpeg_cmd.extend(["-shortest", "-strict", "experimental"])
+        ffmpeg_cmd.extend(cut_to_video_args(get_video_duration(video_path)))
 
     # Subtitle disposition: hearing_impaired for embedded CC streams (if any)
     for n in range(len(embedded_cc_streams)):
@@ -1049,18 +1064,12 @@ def _join_media_ffmpeg(
 
     ffmpeg_cmd.extend(
         build_subtitle_disposition_args(
-            [
-                SubtitleDispositionInfo(
-                    language=subtitle.get("language", ""),
-                    forced=bool(subtitle.get("forced")),
-                    sdh=bool(subtitle.get("sdh")),
-                    cc=bool(subtitle.get("cc")),
-                )
-                for subtitle in subtitle_tracks
-            ],
+            [SubtitleDispositionInfo.from_track(subtitle) for subtitle in subtitle_tracks],
             SUBTITLE_DISPOSITION_LANGUAGE,
         )
     )
+
+    ffmpeg_cmd.extend(ffmpeg_attach_args(collect_font_attachments([s["path"] for s in subtitle_tracks], out_path)))
 
     ffmpeg_cmd.extend(_build_global_metadata_flags())
     if chapter_input_idx is not None:
@@ -1070,13 +1079,23 @@ def _join_media_ffmpeg(
     total_duration = get_video_duration(video_path)
     logger.info(f"Running Join Media command: {' '.join(ffmpeg_cmd)}")
     _join_t0 = time.monotonic()
-    result_json = capture_ffmpeg_real_time(ffmpeg_cmd, "[yellow]FFMPEG [cyan]Join media", total_duration)
+    try:
+        result_json = capture_ffmpeg_real_time(ffmpeg_cmd, "[yellow]FFMPEG [cyan]Join media", total_duration)
+    except KeyboardInterrupt:
+        # Ctrl+C during the final mux: drop the half-written file and let the interrupt end the run.
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+        raise
+
     _exit_code = result_json.get("exit_code")
     if _exit_code:
         _tail = "\n".join(result_json.get("last_lines") or [])
         logger.error(f"Join Media ffmpeg exited with code {_exit_code} -> {out_path} in {time.monotonic() - _join_t0:.1f}s\n{_tail}")
     else:
         logger.info(f"Join Media finished -> {out_path} in {time.monotonic() - _join_t0:.1f}s")
+    
     if context_tracker.should_print:
         print()
 
@@ -1103,53 +1122,20 @@ def _join_media_mkvmerge(
     if title:
         cmd += ["--title", title]
 
-    chapter_file = _write_ogm_chapters(chapters) if chapters else None
-    if chapter_file:
-        cmd += ["--chapters", chapter_file]
+    chapter_args, chapter_file = mkvmerge_chapters_args(chapters)
+    cmd += chapter_args
 
+    if video_name := video_track_name(video_path):
+        cmd += ["--track-name", f"0:{video_name}"]
     cmd += ["--no-audio", "--no-subtitles", "--no-attachments", video_path]
 
     for i, audio_track in enumerate(audio_tracks):
         lang_code = _mkvmerge_lang_flag(audio_track)
-        track_name = _mkvmerge_track_name(audio_track)
         clean_audio_path = _strip_drm_boxes(audio_track["path"])
-        cmd += _mkvmerge_add_track("audio", clean_audio_path, lang_code, track_name, default=(i == 0))
+        cmd += _mkvmerge_add_track("audio", clean_audio_path, lang_code, track_title_and_iso_lang(audio_track)[0], default=(i == 0))
 
-    config_lang = (SUBTITLE_DISPOSITION_LANGUAGE or "").lower().strip()
-    default_assigned = False
-    for subtitle in subtitle_tracks:
-        sub_path = subtitle["path"]
-        sub_ext = os.path.splitext(sub_path)[1].lower().lstrip(".")
-        lang_display = subtitle.get("lang", subtitle.get("language", "unknown"))
-        lang_iso = resolve_ietf(lang_display)  # mkvmerge language-ietf: keep region, strip flags
-        lang_lower = subtitle.get("language", "").lower()
-
-        is_forced = "_forced" in lang_lower or "-forced" in lang_lower or bool(subtitle.get("forced"))
-        is_hi = (
-            "_sdh" in lang_lower
-            or "_cc" in lang_lower
-            or "-sdh" in lang_lower
-            or "-cc" in lang_lower
-            or bool(subtitle.get("sdh"))
-            or bool(subtitle.get("cc"))
-        )
-        console.print(f"[yellow]    - [cyan]Subtitle lang [red]{lang_display}.{sub_ext}")
-
-        # default track: segui SUBTITLE_DISPOSITION_LANGUAGE, altrimenti mai default
-        is_default = bool(config_lang and not default_assigned and _disposition_lang_matches(subtitle.get("language", ""), config_lang, subtitle))
-        if is_default:
-            console.print(f"[yellow]    Setting disposition: [red]{lang_display}")
-            default_assigned = True
-
-        cmd += _mkvmerge_add_track(
-            "subtitle", sub_path, lang_iso, lang_display, default=is_default, forced=is_forced, hearing_impaired=is_hi
-        )
-
-    if chapters:
-        logger.info(f"Adding {len(chapters)} chapter(s) inline...")
-        console.print(f"[cyan]\nMerging [red]{len(chapters)} [cyan]chapter(s)...")
-        for chapter in chapters:
-            console.print(f"[yellow]    - [red]{_format_timestamp(chapter['seconds'])}[cyan]: [red]{chapter.get('name', '')}")
+    cmd += mkvmerge_subtitle_args(subtitle_tracks)
+    cmd += mkvmerge_attach_args(collect_font_attachments([s["path"] for s in subtitle_tracks], out_path))
 
     logger.info(f"Running Join Media (mkvmerge) command: {' '.join(cmd)}")
     total_duration = get_video_duration(video_path)

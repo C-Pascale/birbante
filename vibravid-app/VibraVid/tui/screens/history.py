@@ -3,9 +3,7 @@
 
 """History screen: past downloads viewer with status, paths, timestamps and errors."""
 
-import datetime
 import logging
-import uuid
 from typing import Any
 
 from textual import on
@@ -13,34 +11,18 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.timer import Timer
-from textual.widgets import Button, DataTable, Header, Static
+from textual.widgets import Button, DataTable, Static
 
 from VibraVid.cli.command.equivalent_command import EquivalentCommandBuilder
-from VibraVid.cli.command.queue import (
-    _PROCESS_TAG,
-    _load_queue,
-    _now_iso,
-    _queue_path,
-    _QueueLock,
-    _save_queue,
-)
+from VibraVid.cli.command.queue import enqueue_argv
 from VibraVid.core.ui.tracker import download_tracker
+from VibraVid.tui.formatting import format_time
 from VibraVid.tui.i18n import t
 from VibraVid.tui.widgets.custom_footer import CustomFooter
-from VibraVid.utils.system_open import open_file, open_folder
+from VibraVid.tui.widgets.topbar import TopBar
+from VibraVid.utils.system.system_open import open_file, open_folder
 
 logger = logging.getLogger(__name__)
-
-
-def _format_time(ts: Any) -> str:
-    if not ts:
-        return "-"
-    try:
-        if isinstance(ts, (int, float)):
-            return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-        return str(ts)
-    except Exception:
-        return str(ts)
 
 
 class HistoryScreen(Screen):
@@ -52,7 +34,7 @@ class HistoryScreen(Screen):
         self._history_items: list[dict[str, Any]] = []
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield TopBar(t("nav_history"), t("ctx_history"))
         with Vertical(id="history-panel"):
             yield Static(t("download_history"), classes="panel-title")
             yield Static(
@@ -73,7 +55,7 @@ class HistoryScreen(Screen):
                 yield Button(f"📁 {t('open_folder')}", id="open-folder-history-btn")
                 yield Button(t("re_enqueue_item"), id="retry-history-btn")
                 yield Button(t("clear_history"), id="clear-history-btn")
-        yield CustomFooter()
+        yield CustomFooter([("↑↓", t("hint_move")), ("tab", t("hint_field"))])
 
     def on_mount(self) -> None:
         table = self.query_one("#history-table", DataTable)
@@ -113,7 +95,7 @@ class HistoryScreen(Screen):
             status = str(dl.get("status", "unknown"))
             path = str(dl.get("path") or "-")
             path_short = path if len(path) <= 40 else "..." + path[-37:]
-            end_time = _format_time(dl.get("end_time") or dl.get("last_update"))
+            end_time = format_time(dl.get("end_time") or dl.get("last_update"))
 
             if status == "completed":
                 status_fmt = f"[green]{status}[/green]"
@@ -168,7 +150,7 @@ class HistoryScreen(Screen):
             f"[bold cyan]Title:[/] {dl.get('title', '?')}",
             f"[bold cyan]Status:[/] {dl.get('status', '?')}   [bold cyan]Progress:[/] {dl.get('progress', 0):.1f}%",
             f"[bold cyan]Output Path:[/] {dl.get('path') or '-'}",
-            f"[bold cyan]Start Time:[/] {_format_time(dl.get('start_time'))}   [bold cyan]End Time:[/] {_format_time(dl.get('end_time'))}",
+            f"[bold cyan]Start Time:[/] {format_time(dl.get('start_time'))}   [bold cyan]End Time:[/] {format_time(dl.get('end_time'))}",
         ]
 
         if dl.get("error"):
@@ -300,25 +282,8 @@ class HistoryScreen(Screen):
             self.app.notify("Could not construct equivalent command to retry.", severity="error")
             return
 
-        tag = _PROCESS_TAG
-        path = _queue_path(tag)
-        item = {
-            "id": uuid.uuid4().hex[:8],
-            "argv": argv,
-            "status": "pending",
-            "tag": tag,
-            "enqueued_at": _now_iso(),
-            "started_at": None,
-            "finished_at": None,
-            "returncode": None,
-            "attempts": 0,
-        }
-
         try:
-            with _QueueLock(path):
-                data = _load_queue(path)
-                data.setdefault("items", []).append(item)
-                _save_queue(path, data)
+            item = enqueue_argv(argv)
             self.app.notify(f"Re-queued download '{title[:25]}' ({item['id']})", severity="information")
         except Exception as e:
             self.app.notify(f"Failed to re-queue download: {e}", severity="error")

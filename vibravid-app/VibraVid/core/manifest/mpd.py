@@ -7,7 +7,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse
 
 from rich.console import Console
 
@@ -163,10 +163,13 @@ def _is_ad_period(
     has_drm = period_element.find(".//mpd:ContentProtection", _NS) is not None
 
     xlink_actuate = ""
+    dai_ad_period = False
     for attr_name, attr_value in period_element.attrib.items():
-        if attr_name.lower().endswith("actuate"):
+        attr_name = attr_name.lower()
+        if attr_name.endswith("actuate"):
             xlink_actuate = (attr_value or "").strip().lower()
-            break
+        elif attr_name.endswith("adperiod"):
+            dai_ad_period = (attr_value or "").strip().lower() == "true"
 
     asset_identifier = period_element.find(".//mpd:AssetIdentifier", _NS)
     asset_text = (asset_identifier.text or "").strip().lower() if asset_identifier is not None else ""
@@ -176,11 +179,11 @@ def _is_ad_period(
 
     logger.debug(
         f"_is_ad_period | url={period_url} | url_ad={url_is_ad} | host_ad={host_is_ad} | xlink_onload={xlink_is_ad} "
-        f"| asset_ad={asset_is_ad} | has_drm={has_drm} | thumbnail_convention={thumbnail_convention_active} "
+        f"| asset_ad={asset_is_ad} | dai_ad={dai_ad_period} | has_drm={has_drm} | thumbnail_convention={thumbnail_convention_active} "
         f"| has_thumbnail={has_thumbnail} | duration={period_duration:.1f}s | thumbnail_ad={thumbnail_is_ad}"
     )
 
-    if (url_is_ad or host_is_ad or xlink_is_ad or asset_is_ad) and not has_drm:
+    if (url_is_ad or host_is_ad or xlink_is_ad or asset_is_ad or dai_ad_period) and not has_drm:
         return True
     return thumbnail_is_ad
 
@@ -201,6 +204,9 @@ def _is_file_url(url: str) -> bool:
 
 
 class DashParser:
+    _AUTH_QUERY_HINTS = ("token", "hmac", "signature", "policy", "key-pair-id", "x-amz-", "auth")
+    _AUTH_QUERY_KEYS = frozenset({"sig", "hdnts", "hdntl", "wmsauthsign", "md5", "expires", "hash-algorithm"})
+
     def __init__(
         self,
         mpd_url: str,
@@ -257,14 +263,17 @@ class DashParser:
             return source_query
         return urlencode(filtered)
 
-    @staticmethod
-    def _inherit_query(segment_url: str, query_suffix: str) -> str:
-        """Append the precomputed *query_suffix* (see ``_compute_query_suffix``)"""
+    @classmethod
+    def _inherit_query(cls, segment_url: str, query_suffix: str) -> str:
+        """Append the precomputed *query_suffix* (see ``_compute_query_suffix``). A segment with its own query keeps it and only gains the manifest's missing auth params (DAZN: template has ``?vod_type=..``, ``dazn-token`` is only on the MPD URL)"""
         if not query_suffix:
             return segment_url
-        if "?" in segment_url:
-            return segment_url
-        return f"{segment_url}?{query_suffix}"
+        if "?" not in segment_url:
+            return f"{segment_url}?{query_suffix}"
+
+        present = {k.lower() for k, _ in parse_qsl(urlparse(segment_url).query, keep_blank_values=True)}
+        extra = [pair for pair in query_suffix.split("&") if (key := unquote(pair.partition("=")[0]).lower()) not in present and (key in cls._AUTH_QUERY_KEYS or any(hint in key for hint in cls._AUTH_QUERY_HINTS))]
+        return f"{segment_url}&{'&'.join(extra)}" if extra else segment_url
 
     def fetch_manifest(self) -> bool:
         start_parsing_time = time.time()
@@ -360,6 +369,9 @@ class DashParser:
 
         # Reset range-split tracking
         self._uses_range_split = False
+        
+        # Advertisement periods dropped by this parse (a live poll that only sees ads is a break, not the end of the stream)
+        self.ad_periods_skipped = 0
 
         def _period_has_thumbnail(period_element) -> bool:
             return any(
@@ -380,6 +392,7 @@ class DashParser:
                 period_duration=period_duration,
             ):
                 logger.info(f"DASH period skipped (advertisement) | period={period_idx} url={period_base_url}")
+                self.ad_periods_skipped += 1
                 continue
 
             period_durations[period_idx] = period_duration
@@ -637,12 +650,14 @@ class DashParser:
                 s.drm.method = "cenc"
 
         # Segments: SegmentTemplate > SegmentList > BaseURL single-file
-        tmpl = _first_not_none(rep.find("mpd:SegmentTemplate", _NS), adapt.find("mpd:SegmentTemplate", _NS))
+        tmpl_rep = rep.find("mpd:SegmentTemplate", _NS)
+        tmpl_adapt = adapt.find("mpd:SegmentTemplate", _NS)
+        tmpl = _first_not_none(tmpl_rep, tmpl_adapt)
         seg_list = _first_not_none(rep.find("mpd:SegmentList", _NS), adapt.find("mpd:SegmentList", _NS))
         seg_base = _first_not_none(rep.find("mpd:SegmentBase", _NS), adapt.find("mpd:SegmentBase", _NS))
 
         if tmpl is not None:
-            self._apply_segment_template(tmpl, rep_id, s, period_start, rep_base_url, period_duration=period_duration)
+            self._apply_segment_template(tmpl, rep_id, s, period_start, rep_base_url, period_duration=period_duration, tmpl_adapt=tmpl_adapt)
             s.supports_live_decryption = True  # True segments available
         elif seg_list is not None:
             self._apply_segment_list(seg_list, s, rep_base_url)
@@ -918,6 +933,9 @@ class DashParser:
         base_el = element.find("mpd:BaseURL", _NS)
         if base_el is not None and base_el.text and base_el.text.strip():
             resolved = urljoin(parent_base, base_el.text.strip())
+            if urlparse(resolved).path.lower().endswith(".mpd"):
+                return urljoin(resolved, ".")
+        
             if resolved.endswith("/") or not _is_file_url(resolved):
                 return resolved if resolved.endswith("/") else resolved + "/"
 
@@ -965,7 +983,7 @@ class DashParser:
         expanded = _SEGMENT_TOKEN_RE.sub(_repl, escaped)
         return expanded.replace("__DASH_DOLLAR__", "$")
 
-    def _apply_segment_template(self, tmpl, rep_id, stream, period_start, base_url, period_duration=0.0):
+    def _apply_segment_template(self, tmpl, rep_id, stream, period_start, base_url, period_duration=0.0, tmpl_adapt=None):
         if "/ad/" in base_url.lower():
             logger.info(f"DashParser: segment skipped (ad path) | url={base_url}")
             return
@@ -973,7 +991,8 @@ class DashParser:
         init_tpl = tmpl.get("initialization", "")
         media_tpl = tmpl.get("media", "")
         start_num = int(tmpl.get("startNumber", 1))
-        timescale = int(tmpl.get("timescale", 1))
+        # Inherit timescale from AdaptationSet template if not in Representation template
+        timescale = int(tmpl.get("timescale", tmpl_adapt.get("timescale", "1") if tmpl_adapt is not None else "1"))
         bandwidth = int(stream.bitrate or 0)
         start_time = int(period_start * timescale) if period_start else 0
 
@@ -1046,6 +1065,11 @@ class DashParser:
                 # requests segments past what that Period actually has on the CDN.
                 effective_duration = period_duration or stream.duration
                 total_segments = math.ceil(effective_duration * timescale / seg_duration)
+                
+                # endNumber is the last segment the CDN has: the period duration can round up past it (TIMvision subtitles)
+                end_num = tmpl.get("endNumber") or (tmpl_adapt.get("endNumber") if tmpl_adapt is not None else None)
+                if end_num and str(end_num).isdigit():
+                    total_segments = min(total_segments, int(end_num) - start_num + 1)
                 number_iter = range(start_num, start_num + total_segments)
 
             seg_dur_s = seg_duration / timescale if timescale > 0 else 0.0

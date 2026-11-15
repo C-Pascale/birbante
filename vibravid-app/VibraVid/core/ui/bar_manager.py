@@ -157,6 +157,21 @@ class DownloadBarManager:
                     compact_metrics=False,
                 )
 
+    def decrypt_progress_cb(self, task_key: str):
+        """Callback for ``Decryptor`` progress: continue the track's own row for the decrypt phase (only the bar position and the status text change)."""
+        def _cb(parsed: dict[str, Any] | None) -> None:
+            if not parsed:
+                return
+            self.handle_progress_line(
+                {
+                    "task_key": task_key,
+                    "pct": parsed.get("pct"),
+                    "speed": parsed.get("status") or "Decrypt",
+                }
+            )
+
+        return _cb
+
     def handle_progress_line(self, parsed: dict[str, Any] | None):
         if not parsed:
             return
@@ -167,7 +182,7 @@ class DownloadBarManager:
             or f"{parsed.get('track', 'trk')}_{parsed.get('label', '')}"
         )
         explicit_label = parsed.get("label")
-        label = explicit_label or key
+        label = explicit_label or key  # first-seen row only; never pushed to the tracker
 
         # ── Create task if first time we see this key ──────────────────────
         if key not in self.tasks:
@@ -207,7 +222,7 @@ class DownloadBarManager:
                 parsed.get("speed"),
                 parsed.get("size"),
                 parsed.get("segments"),
-                label=label,
+                label=explicit_label,  # a tick without a label must not overwrite the rich one with the raw key
                 display_label=parsed.get("display_label"),
                 quality=parsed.get("quality"),
                 language=parsed.get("language"),

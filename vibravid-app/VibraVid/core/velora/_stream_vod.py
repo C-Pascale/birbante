@@ -24,6 +24,7 @@ from .util.formatting import format_size
 
 logger = logging.getLogger("manual")
 REQUEST_TIMEOUT = config_manager.config.get_int("REQUESTS", "timeout")
+_RANGED_CHUNK_BYTES = 8 * 1024 * 1024
 
 
 def _frag_init_probe(dl_segs: list[dict], headers: dict) -> tuple[bool, str | None]:
@@ -73,7 +74,7 @@ class VodStreamMixin:
     _SIZE_PROBE_WORKERS = 4  # CDNs answer 503 to a burst of concurrent HEADs
     _SIZE_PROBE_TIMEOUT = 5
     _SIZE_PROBE_BUDGET = 10.0
-    
+
     def _apply_max_time(self, dl_segs: list[dict]) -> list[dict]:
         start, end = self.max_time if isinstance(self.max_time, tuple) else (0.0, self.max_time)
         if (not start or start <= 0) and end is None:
@@ -311,7 +312,8 @@ class VodStreamMixin:
             self.decrypt_failures.append(
                 {"label": label, "track": label, "message": f"no key for required KID(s): {required}", "skipped": True}
             )
-        self._finish_bar_task(bar_manager, task_key or self._stream_task_key(stream), "Skipped")
+        task_key = task_key or self._stream_task_key(stream)
+        self._finish_bar_task(bar_manager, task_key, "Skipped", self._skipped_track_bar_label(stream, task_key))
         self._record_track_done(self._stream_task_key(stream), None)
 
     def _skip_stream_wrong_key(self, stream, kid: str, bar_manager=None, task_key: str | None = None) -> None:
@@ -330,8 +332,16 @@ class VodStreamMixin:
                 }
             )
 
-        self._finish_bar_task(bar_manager, task_key or self._stream_task_key(stream), "Failed")
+        task_key = task_key or self._stream_task_key(stream)
+        self._finish_bar_task(bar_manager, task_key, "Failed", self._skipped_track_bar_label(stream, task_key))
         self._record_track_done(self._stream_task_key(stream), None)
+
+    def _report_stream_error(self, stream, bar_manager, exc: Exception) -> None:
+        """Mark a track whose playlist could not be fetched as "Error <HTTP status>" on its progress-bar row; the track is dropped, not retried at another quality."""
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        task_key = self._stream_task_key(stream)
+        self._finish_bar_task(bar_manager, task_key, f"Error {status}" if status else "Error", self._skipped_track_bar_label(stream, task_key))
+        self._record_track_done(task_key, None)
 
     # Live trial: wait until the growing single-file segment passes
     _SIDX_CHUNK_BYTES = 16 * 1024 * 1024
@@ -369,7 +379,7 @@ class VodStreamMixin:
                 return
             if not norm_keys:
                 return
-            
+
             keys_arg = [f"{str(k).lower()}:{str(v).lower()}" for k, v in norm_keys]
             try:
                 ffmpeg_path = get_ffmpeg_path()
@@ -406,7 +416,7 @@ class VodStreamMixin:
                         return
                     if self._kids_poisoned(kids) is not None:
                         return  # someone else already proved it
-                    
+
                     # velora writes to "<final>.part" and renames at the end.
                     size = 0
                     for p in (seg_path.with_name(seg_path.name + ".part"), seg_path):
@@ -414,7 +424,7 @@ class VodStreamMixin:
                             size = max(size, p.stat().st_size)
                         except OSError:
                             pass
-                        
+
                     if size == last_size:
                         stalled += 1
                         if stalled >= self._TRIAL_STALL_POLLS:
@@ -528,9 +538,16 @@ class VodStreamMixin:
                     return
 
                 if err and "key is wrong" in err:
+                    if self._recover_wrong_key(
+                        kids,
+                        lambda keys: daemon.decrypt(str(in_path), str(out_path), keys, None, key_sanity=True, ffmpeg_path=ffmpeg_path),
+                    ):
+                        logger.info(f"live key-trial: fallback key passed for {label} -- download continues")
+                        return
+
                     logger.error(f"live key-trial: stored key is wrong for {label} -- terminating mid-download")
                     console.print(f"[red]Terminating {label} (live key-trial):[/red] wrong key, stopping download")
-                    self._register_wrong_key(kids)
+                    self._register_wrong_key(kids, self.license_url, getattr(getattr(stream, "drm", None), "pssh", None))
                     return
 
                 logger.info(f"live key-trial inconclusive for {label} ({err or 'no verdict'}) -- download continues")
@@ -544,15 +561,80 @@ class VodStreamMixin:
         t = threading.Thread(target=_run, daemon=True, name=f"key-trial-{getattr(stream, 'id', '?')}")
         t.start()
 
+    def _skipped_track_bar_label(self, stream, task_key: str) -> str:
+        """Return a label for a skipped track's progress bar row, or "" if no label should be shown. The row is marked "Skipped" in the progress bar manager."""
+        if stream.type == "video":
+            return ""
+
+        label = self._stream_progress_label(stream, task_key)
+        if label:
+            return label
+
+        if stream.type == "audio":
+            return f"[bold cyan]Aud[/bold cyan] {self._audio_stream_label(stream)}"
+
+        if stream.type == "subtitle":
+            return f"[bold cyan]Sub[/bold cyan] {self._sub_stream_label(stream)}"
+
+        return ""
+
     @staticmethod
-    def _finish_bar_task(bar_manager, task_key: str, status: str) -> None:
+    def _finish_bar_task(bar_manager, task_key: str, status: str, label: str = "") -> None:
         """Mark a track's progress-bar row terminal so it never freezes at 0B."""
         if bar_manager is None or not task_key:
             return
+
+        line = {"task_key": task_key, "pct": 100, "speed": status}
+        if label:
+            line["label"] = label
+
         try:
-            bar_manager.handle_progress_line({"task_key": task_key, "pct": 100, "speed": status})
+            bar_manager.handle_progress_line(line)
         except Exception:
             pass
+
+    def _limit_segments(self, dl_segs: list[dict], label: str, keep_init: bool = True) -> list[dict]:
+        """Apply ``--max-segments`` (``N`` or ``(start, end)``); the leading init segment is kept unless ``keep_init`` is False."""
+        seg_start, seg_end = self.max_segments if isinstance(self.max_segments, tuple) else (0, self.max_segments)
+        if seg_start > 0 or seg_end is not None:
+            if keep_init and dl_segs and dl_segs[0].get("seg_type") == "init":
+                dl_segs = [dl_segs[0]] + dl_segs[1:][seg_start:seg_end]
+            else:
+                dl_segs = dl_segs[seg_start:seg_end]
+            logger.debug(f"Limiting {label} download to segments [{seg_start}:{seg_end}] ({len(dl_segs)} segments)")
+        return dl_segs
+
+    def _make_seg_url_refresher(self, label: str, dl_segs: list[dict]):
+        """Closure that re-signs the URLs of failed segments with the query string of a freshly fetched manifest URL."""
+        def _refresh_seg_urls(failed_numbers: list[int]) -> dict[int, str]:
+            logger.info(f"{label} token refresh: {len(failed_numbers)} failed segment(s), attempting manifest refresh to get new token")
+            if not self.manifest_refresh_fn:
+                return {}
+
+            fresh_master = self.manifest_refresh_fn()
+            if not fresh_master:
+                logger.error(f"{label} token refresh: manifest_refresh_fn returned no URL")
+                return {}
+
+            fresh_query = urlsplit(fresh_master).query
+            failed_set = set(failed_numbers)
+            return {
+                s["number"]: urlunsplit(urlsplit(s["url"])._replace(query=fresh_query))
+                for s in dl_segs
+                if s["number"] in failed_set
+            }
+
+        return _refresh_seg_urls
+
+    def _probe_kid_or_skip(self, stream, dl_segs: list[dict], headers: dict, bar_manager, probed_kid: str | None = None) -> bool:
+        """Probe the init segment for the KID when the manifest didn't tell it; True (and the stream is skipped) if no provided key covers it."""
+        if probed_kid is None and self._needs_kid_probe(stream):
+            _, probed_kid = _frag_init_probe(dl_segs, headers)
+
+        if probed_kid and not self._key_matches_kid(probed_kid):
+            self._skip_stream_no_key(stream, probed_kid, bar_manager)
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Dispatch per stream type
@@ -568,7 +650,7 @@ class VodStreamMixin:
             self._skip_stream_wrong_key(stream, poisoned, bar_manager)
             return
 
-        effective_live = self._session_live_decrypt
+        effective_live = self._session_live_decrypt and getattr(stream, "supports_live_decryption", True)
 
         if self.manifest_type == "HLS":
             if stream.is_live:
@@ -585,6 +667,7 @@ class VodStreamMixin:
                     base_url = hls_base_url(playlist_url)
                 except Exception as exc:
                     logger.error(f"Failed to fetch HLS playlist for live detection: {exc}")
+                    self._report_stream_error(stream, bar_manager, exc)
                     return
                 self._download_hls_live_stream(
                     stream, bar_manager, live_decryption=effective_live, first_content=first_content, base_url=base_url
@@ -616,12 +699,59 @@ class VodStreamMixin:
                 playlist_content = resp.text
         except Exception as exc:
             logger.error(f"Failed to fetch HLS variant playlist: {exc}")
+            self._report_stream_error(stream, bar_manager, exc)
             return
 
         base_url = hls_base_url(playlist_url)
+        ad_fn = getattr(self, "ad_decision_fn", None)
+        rendition = getattr(stream, "language", "") or getattr(stream, "id", "")
+
+        def _ad_block_filter(blocks, content):
+            try:
+                summary = [{"init_url": b.get("init"), "n_seg": len(b.get("segments", []))} for b in blocks]
+                decision = ad_fn("hls", content, {"blocks": summary, "rendition": rendition}) or {}
+            except Exception as exc:
+                logger.debug(f"HLS ad decision failed, keeping all blocks: {exc}")
+                return None
+
+            if decision.get("keep_init_urls") is not None:
+                return set(decision["keep_init_urls"])
+
+            drop = set(decision.get("drop_init_urls") or [])
+            if not drop:
+                return None
+
+            return {b.get("init") for b in blocks if b.get("init") not in drop}
+
         media_segs, init_url = parse_hls_variant_playlist(
-            playlist_content, base_url, enc_override=getattr(self, "hls_enc_override", None)
+            playlist_content, base_url, enc_override=getattr(self, "hls_enc_override", None),
+            ad_block_filter=_ad_block_filter if ad_fn is not None else None,
         )
+
+        if ad_fn is not None:
+            try:
+                seg_decision = ad_fn("hls", playlist_content, {"rendition": rendition, "n_seg": len(media_segs)}) or {}
+            except Exception as exc:
+                logger.debug(f"HLS ad decision failed, keeping all segments: {exc}")
+                seg_decision = {}
+
+            try:
+                seg_drop = {int(p) for p in (seg_decision.get("drop_seg_idx") or [])}
+            except (TypeError, ValueError):
+                seg_drop = set()
+
+            if seg_drop:
+                kept_segs = [s for s in media_segs if s.get("playlist_idx", s.get("number", 0)) not in seg_drop]
+                if kept_segs:
+                    logger.info(
+                        f"HLS ad decision applied: dropped {len(media_segs) - len(kept_segs)}/{len(media_segs)}"
+                        f" ad segment(s), {len(kept_segs)} kept | rendition={rendition!r}"
+                    )
+                    media_segs = kept_segs
+                    for seg_num, seg in enumerate(media_segs):
+                        seg["number"] = seg_num
+                else:
+                    logger.warning("HLS ad decision would drop all segments, keeping everything")
 
         if not media_segs and not init_url:
             logger.error(f"HLS variant playlist has no segments: {playlist_url}")
@@ -660,40 +790,12 @@ class VodStreamMixin:
                 }
             )
 
-        if self._needs_kid_probe(stream):
-            _, probed_kid = _frag_init_probe(dl_segs, all_headers)
-            if probed_kid and not self._key_matches_kid(probed_kid):
-                self._skip_stream_no_key(stream, probed_kid, bar_manager)
-                return
+        if self._probe_kid_or_skip(stream, dl_segs, all_headers, bar_manager):
+            return
 
-        seg_start, seg_end = self.max_segments if isinstance(self.max_segments, tuple) else (0, self.max_segments)
-        if seg_start > 0 or seg_end is not None:
-            if init_url:
-                dl_segs = [dl_segs[0]] + dl_segs[1:][seg_start:seg_end]
-            else:
-                dl_segs = dl_segs[seg_start:seg_end]
-            logger.debug(f"Limiting HLS download to segments [{seg_start}:{seg_end}] ({len(dl_segs)} segments)")
-
+        dl_segs = self._limit_segments(dl_segs, "HLS")
         dl_segs = self._apply_max_time(dl_segs)
         self._sync_estimated_size(stream, dl_segs, all_headers)
-
-        def _refresh_hls_seg_urls(failed_numbers: list[int]) -> dict[int, str]:
-            logger.info(f"HLS token refresh: {len(failed_numbers)} failed segment(s), attempting manifest refresh to get new token")
-            if not self.manifest_refresh_fn:
-                return {}
-
-            fresh_master = self.manifest_refresh_fn()
-            if not fresh_master:
-                logger.error("HLS token refresh: manifest_refresh_fn returned no URL")
-                return {}
-
-            fresh_query = urlsplit(fresh_master).query
-            failed_set = set(failed_numbers)
-            return {
-                s["number"]: urlunsplit(urlsplit(s["url"])._replace(query=fresh_query))
-                for s in dl_segs
-                if s["number"] in failed_set
-            }
 
         self._download_stream_generic(
             dl_segs,
@@ -702,7 +804,7 @@ class VodStreamMixin:
             "ts",
             bar_manager,
             live_decryption=live_decryption,
-            seg_url_refresh_fn=_refresh_hls_seg_urls,
+            seg_url_refresh_fn=self._make_seg_url_refresher("HLS", dl_segs),
         )
 
     def _download_dash_stream(self, stream, bar_manager: DownloadBarManager, live_decryption: bool = False) -> None:
@@ -720,7 +822,7 @@ class VodStreamMixin:
             # that all reference the exact same SegmentBase resource
             media_segs = [s for s in stream.segments if s.seg_type == "media"]
             unique_media = {(s.url, s.byte_range) for s in media_segs}
-            
+
             if len(unique_media) <= 1:
                 logger.info(f"DASH multi-period stream ({len(media_periods)} periods) but every Period shares the same media segment -- treating as single-period | {stream.type} {stream.resolution or stream.language}")
                 deduped_segments: list = []
@@ -773,7 +875,7 @@ class VodStreamMixin:
                     return
 
         all_headers = self._build_headers()
-        chunk_size = max(8 * 1024 * 1024, 1 * 1024 * 1024)
+        chunk_size = _RANGED_CHUNK_BYTES
         media_segments = [s for s in stream.segments if s.seg_type == "media"]
         unique_media_urls = {s.url for s in media_segments}
         is_single_file = len(unique_media_urls) == 1 and not any(s.byte_range for s in media_segments)
@@ -782,6 +884,7 @@ class VodStreamMixin:
         dl_segs: list[dict] = []
         next_num = 0
         single_file_emitted = False
+        did_arbitrary_split = False
         for seg in stream.segments:
             if seg.byte_range:
                 dl_segs.append(
@@ -805,6 +908,10 @@ class VodStreamMixin:
                     ranged, _total_size = build_dash_sidx_segments(seg.url, all_headers, self._SIDX_CHUNK_BYTES, REQUEST_TIMEOUT)
                 else:
                     ranged, _total_size = build_dash_ranged_segments(seg.url, all_headers, chunk_size, REQUEST_TIMEOUT)
+                    if ranged:
+                        # Arbitrary 8MB slices are NOT box-aligned fragments: per-chunk
+                        # live decrypt + bare-fragment repair can never succeed on them.
+                        did_arbitrary_split = True
 
                 if ranged:
                     for part in ranged:
@@ -829,34 +936,9 @@ class VodStreamMixin:
 
         self._assign_segment_durations(stream, dl_segs, all_headers)
 
-        seg_start, seg_end = self.max_segments if isinstance(self.max_segments, tuple) else (0, self.max_segments)
-        if seg_start > 0 or seg_end is not None:
-            if dl_segs and dl_segs[0].get("seg_type") == "init":
-                dl_segs = [dl_segs[0]] + dl_segs[1:][seg_start:seg_end]
-            else:
-                dl_segs = dl_segs[seg_start:seg_end]
-            logger.debug(f"Limiting DASH download to segments [{seg_start}:{seg_end}] ({len(dl_segs)} segments)")
-
+        dl_segs = self._limit_segments(dl_segs, "DASH")
         dl_segs = self._apply_max_time(dl_segs)
         self._sync_estimated_size(stream, dl_segs, all_headers)
-
-        def _refresh_dash_seg_urls(failed_numbers: list[int]) -> dict[int, str]:
-            logger.info(f"DASH token refresh: {len(failed_numbers)} failed segment(s), attempting manifest refresh to get new token")
-            if not self.manifest_refresh_fn:
-                return {}
-
-            fresh_master = self.manifest_refresh_fn()
-            if not fresh_master:
-                logger.error("DASH token refresh: manifest_refresh_fn returned no URL")
-                return {}
-
-            fresh_query = urlsplit(fresh_master).query
-            failed_set = set(failed_numbers)
-            return {
-                s["number"]: urlunsplit(urlsplit(s["url"])._replace(query=fresh_query))
-                for s in dl_segs
-                if s["number"] in failed_set
-            }
 
         # Single-file byte-range DASH: every media segment is a byte range of ONE file.
         byte_range_single_file = bool(media_segments) and all(s.byte_range for s in media_segments)
@@ -870,11 +952,14 @@ class VodStreamMixin:
                 effective_live = False
                 logger.info("DASH byte-range single-file stream: decrypting after merge (not per-segment)")
 
-        if probed_kid is None and self._needs_kid_probe(stream):
-            _, probed_kid = _frag_init_probe(dl_segs, all_headers)
+        if did_arbitrary_split:
+            # Client-side 8MB slices of one file never start on a moof boundary,
+            # so live per-chunk decrypt (and its bare-fragment repair check) fails
+            # on every chunk -- download, merge, then decrypt the whole file.
+            effective_live = False
+            logger.info("DASH single-file stream split into arbitrary byte ranges: decrypting after merge (not per-segment)")
 
-        if probed_kid and not self._key_matches_kid(probed_kid):
-            self._skip_stream_no_key(stream, probed_kid, bar_manager)
+        if self._probe_kid_or_skip(stream, dl_segs, all_headers, bar_manager, probed_kid):
             return
 
         # If the stream is a single-file DASH and live decryption is enabled, spawn a background thread to fetch the growing segment and check for sample-encryption. If the stored key is wrong, poison the KID so all tracks sharing it terminate mid-download.
@@ -892,7 +977,7 @@ class VodStreamMixin:
             "mp4",
             bar_manager,
             live_decryption=effective_live,
-            seg_url_refresh_fn=_refresh_dash_seg_urls,
+            seg_url_refresh_fn=self._make_seg_url_refresher("DASH", dl_segs),
         )
 
     def _download_ism_stream(self, stream, bar_manager: DownloadBarManager, live_decryption: bool = False) -> None:
@@ -901,7 +986,7 @@ class VodStreamMixin:
             return
 
         all_headers = self._build_headers()
-        chunk_size = max(8 * 1024 * 1024, 1 * 1024 * 1024)
+        chunk_size = _RANGED_CHUNK_BYTES
         media_segments = [s for s in stream.segments if s.seg_type == "media"]
         unique_media_urls = {s.url for s in media_segments}
         is_single_file = len(unique_media_urls) == 1 and not any(s.byte_range for s in media_segments)
@@ -955,31 +1040,10 @@ class VodStreamMixin:
 
         self._assign_segment_durations(stream, dl_segs, all_headers)
 
-        seg_start, seg_end = self.max_segments if isinstance(self.max_segments, tuple) else (0, self.max_segments)
-        if seg_start > 0 or seg_end is not None:
-            dl_segs = dl_segs[seg_start:seg_end]
-            logger.debug(f"Limiting ISM download to segments [{seg_start}:{seg_end}] ({len(dl_segs)} segments)")
-
+        # Unlike HLS/DASH, ISM slices the whole plan, init segment included.
+        dl_segs = self._limit_segments(dl_segs, "ISM", keep_init=False)
         dl_segs = self._apply_max_time(dl_segs)
         self._sync_estimated_size(stream, dl_segs, all_headers)
-
-        def _refresh_ism_seg_urls(failed_numbers: list[int]) -> dict[int, str]:
-            logger.info(f"ISM token refresh: {len(failed_numbers)} failed segment(s), attempting manifest refresh to get new token")
-            if not self.manifest_refresh_fn:
-                return {}
-
-            fresh_master = self.manifest_refresh_fn()
-            if not fresh_master:
-                logger.error("ISM token refresh: manifest_refresh_fn returned no URL")
-                return {}
-
-            fresh_query = urlsplit(fresh_master).query
-            failed_set = set(failed_numbers)
-            return {
-                s["number"]: urlunsplit(urlsplit(s["url"])._replace(query=fresh_query))
-                for s in dl_segs
-                if s["number"] in failed_set
-            }
 
         # A byte-range-split single file has no per-fragment boundary to decrypt
         # independently -- unless the first segment turns out to be a real
@@ -996,13 +1060,9 @@ class VodStreamMixin:
                 effective_live = False
                 logger.info("ISM byte-range single-file stream: decrypting after merge (not per-segment)")
 
-        if probed_kid is None and self._needs_kid_probe(stream):
-            _, probed_kid = _frag_init_probe(dl_segs, all_headers)
-
-        if probed_kid and not self._key_matches_kid(probed_kid):
-            self._skip_stream_no_key(stream, probed_kid, bar_manager)
+        if self._probe_kid_or_skip(stream, dl_segs, all_headers, bar_manager, probed_kid):
             return
 
         self._download_stream_generic(
-            dl_segs, stream, "ism", "mp4", bar_manager, live_decryption=effective_live, seg_url_refresh_fn=_refresh_ism_seg_urls
+            dl_segs, stream, "ism", "mp4", bar_manager, live_decryption=effective_live, seg_url_refresh_fn=self._make_seg_url_refresher("ISM", dl_segs)
         )

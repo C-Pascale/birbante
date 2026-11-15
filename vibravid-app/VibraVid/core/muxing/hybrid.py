@@ -1,10 +1,13 @@
 # 16.04.24
 
 import asyncio
+import json
 import logging
+import math
 import re
 import subprocess
 from collections.abc import Iterable
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +19,19 @@ from VibraVid.core.muxing.helper._ffprobe_cache import ffprobe_cached
 from VibraVid.core.muxing.helper.audio.probe import get_video_duration
 from VibraVid.core.muxing.helper.info import Mediainfo
 from VibraVid.core.muxing.helper.video import get_media_metadata, is_mpegts_file
+from VibraVid.core.muxing.merge import (
+    _mkvmerge_add_track,
+    _mkvmerge_lang_flag,
+    mkvmerge_chapters_args,
+    mkvmerge_subtitle_args,
+    prepare_chapters,
+    video_track_name,
+)
 from VibraVid.core.ui.tracker import context_tracker
-from VibraVid.core.utils.language import resolve_ietf
+from VibraVid.core.utils.language import track_title_and_iso_lang
 from VibraVid.setup import get_dovi_tool_path, get_ffmpeg_path, get_ffprobe_path, get_mkvmerge_path
 from VibraVid.utils import config_manager, os_manager
-from VibraVid.utils.proc import run_logged
+from VibraVid.utils.system.proc import run_logged
 
 console = Console()
 
@@ -45,6 +56,65 @@ def _run_command(cmd: list[str], description: str) -> bool:
             logger.error(f"{description} failed with exit code {result.returncode}")
         return False
     return True
+
+
+def _video_timing(file_path: Path) -> tuple[int | None, str | None]:
+    """Read source video timing before conversion to raw HEVC drops its timestamps and frame rate."""
+    result = run_logged(
+        [
+            get_ffprobe_path(),
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=start_time,avg_frame_rate,r_frame_rate",
+            "-of",
+            "json",
+            str(file_path),
+        ],
+        "ffprobe hybrid video timing",
+        log=logger,
+        capture_output=True,
+        text=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        logger.warning(f"Could not read video start time from {file_path}: {(result.stderr or '').strip()}")
+        return None, None
+
+    try:
+        streams = json.loads(result.stdout or "{}").get("streams") or []
+        stream = streams[0]
+    except (IndexError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        logger.warning(f"Could not parse video timing from {file_path}: {exc}")
+        return None, None
+
+    start_time_ms = None
+    try:
+        start_time = float(stream["start_time"])
+        if math.isfinite(start_time):
+            start_time_ms = round(start_time * 1000)
+        else:
+            logger.warning(f"Invalid video start time from {file_path}: {start_time}")
+    except (KeyError, TypeError, ValueError):
+        logger.warning(f"Video start time unavailable from {file_path}")
+
+    frame_rate = None
+    for rate_key in ("avg_frame_rate", "r_frame_rate"):
+        try:
+            rate = Fraction(stream[rate_key])
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            continue
+        if rate > 0:
+            frame_rate = f"{rate.numerator}/{rate.denominator}fps"
+            break
+
+    if frame_rate is None:
+        logger.warning(f"Video frame rate unavailable from {file_path}")
+    return start_time_ms, frame_rate
 
 
 def _rpu_profile(dovi_tool: str, rpu_file: Path) -> int | None:
@@ -95,15 +165,6 @@ def _run_progress_command(
     return bool(result)
 
 
-def _track_language(track: dict[str, Any]) -> str:
-    return resolve_ietf(track.get("language") or track.get("lang") or "und")
-
-
-def _track_name(track: dict[str, Any], fallback: str) -> str:
-    name = (track.get("name") or track.get("title") or fallback or "").strip()
-    return name or fallback or "und"
-
-
 @ffprobe_cached
 def probe_media_file(file_path: str) -> dict[str, Any]:
     """Probe a media file and return rich metadata for hybrid decisions."""
@@ -128,6 +189,13 @@ def probe_media_file(file_path: str) -> dict[str, Any]:
     except Exception as exc:
         logger.debug(f"Hybrid stream probe failed for {file_obj}: {exc}")
         return probe
+    finally:
+        try:
+            import signal as _signal
+
+            _signal.set_wakeup_fd(-1)
+        except Exception:
+            pass
 
     video_stream = next((item for item in stream_info if item.type.lower() == "video"), None)
     if video_stream:
@@ -277,8 +345,9 @@ def build_hybrid_output(
     subtitle_tracks: list[dict[str, Any]],
     output_path: str,
     filename_base: str,
+    chapters: list | None = None,
 ) -> str | None:
-    """Build a hybrid DV + HDR10 output when the media probes match the script workflow."""
+    """Build a hybrid DV + HDR10 output when the media probes match the script workflow; *chapters* are baked into the same mkvmerge command."""
     if not video_track:
         return None
 
@@ -404,6 +473,7 @@ def build_hybrid_output(
         except OSError as exc:
             logger.warning(f"Could not remove existing hybrid output {output_file}: {exc}")
 
+    video_start_time_ms, video_frame_rate = _video_timing(actual_hdr_path)
     mux_cmd: list[str] = [
         mkvmerge,
         "-o",
@@ -419,11 +489,17 @@ def build_hybrid_output(
         "--language",
         "0:und",
         "--track-name",
-        "0:Hybrid DV+HDR10",
+        f"0:{video_track_name(str(base_path), hybrid=True, quality=base_probe.get('quality', ''))}",
         "--compression",
         "0:none",
-        str(hybrid_hevc),
     ]
+    if video_frame_rate:
+        mux_cmd.extend(["--default-duration", f"0:{video_frame_rate}"])
+        logger.info(f"Hybrid: preserving source video frame rate ({video_frame_rate})")
+    if video_start_time_ms:
+        mux_cmd.extend(["--sync", f"0:{video_start_time_ms}"])
+        logger.info(f"Hybrid: restoring source video start-time offset ({video_start_time_ms} ms)")
+    mux_cmd.append(str(hybrid_hevc))
 
     for idx, track in enumerate(audio_tracks):
         track_path_str = str(track.get("path") or "").strip()
@@ -434,7 +510,7 @@ def build_hybrid_output(
             continue
 
         # Strip residual enca wrapper boxes left by live CENC segment decryption.
-        lang_token = _track_language(track).replace("-", "_")
+        lang_token = _mkvmerge_lang_flag(track).replace("-", "_")
         clean_audio = work_dir / f"{filename_base}_aud{idx}_{lang_token}.mp4"
         logger.info(f"Hybrid audio[{idx}] strip-enca: {track_path.name} → {clean_audio.name}")
         if _strip_enca(track_path, clean_audio) and clean_audio.exists() and clean_audio.stat().st_size > 0:
@@ -444,36 +520,21 @@ def build_hybrid_output(
             logger.warning(f"Hybrid audio[{idx}] strip-enca failed — using original: {track_path.name}")
 
         mux_cmd.extend(
-            [
-                "--language",
-                f"0:{_track_language(track)}",
-                "--track-name",
-                f"0:{_track_name(track, _track_language(track))}",
-                str(track_path),
-            ]
+            _mkvmerge_add_track("audio", str(track_path), _mkvmerge_lang_flag(track), track_title_and_iso_lang(track)[0], default=(idx == 0))
         )
 
-    for track in subtitle_tracks:
-        track_path_str = str(track.get("path") or "").strip()
-        if not track_path_str:
-            continue
+    mux_cmd.extend(mkvmerge_subtitle_args([t for t in subtitle_tracks if Path(str(t.get("path") or "")).is_file()]))
 
-        track_path = Path(track_path_str)
-        if not track_path.exists():
-            continue
-
-        mux_cmd.extend(
-            [
-                "--language",
-                f"0:{_track_language(track)}",
-                "--track-name",
-                f"0:{_track_name(track, _track_language(track))}",
-                str(track_path),
-            ]
-        )
+    if chapters:
+        chapters = prepare_chapters(chapters, get_video_duration(str(base_path)), str(output_file.parent))
+    chapter_args, chapter_file = mkvmerge_chapters_args(chapters)
+    mux_cmd.extend(chapter_args)
 
     mkv_label = f"[cyan]Mux[/cyan] [green]{output_file.name}[/green] - [yellow]MKVMerge[/yellow]"
-    if not _run_progress_command(mux_cmd, mkv_label, hybrid_hevc, output_file, accept_warnings=True):
+    muxed = _run_progress_command(mux_cmd, mkv_label, hybrid_hevc, output_file, accept_warnings=True)
+    if chapter_file:
+        Path(chapter_file).unlink(missing_ok=True)
+    if not muxed:
         return None
 
     if not output_file.exists() or output_file.stat().st_size <= 0:

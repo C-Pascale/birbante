@@ -3,7 +3,6 @@
 
 """Downloads screen: live progress panel with per-track bars, status badges, cancel/retry."""
 
-import datetime
 import logging
 from typing import Any
 
@@ -12,12 +11,14 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.timer import Timer
-from textual.widgets import Button, DataTable, Header, Static
+from textual.widgets import Button, DataTable, Static
 
 from VibraVid.core.ui.tracker import download_tracker
+from VibraVid.tui.formatting import format_time
 from VibraVid.tui.i18n import t
 from VibraVid.tui.widgets.custom_footer import CustomFooter
-from VibraVid.utils.system_open import open_file, open_folder
+from VibraVid.tui.widgets.topbar import TopBar
+from VibraVid.utils.system.system_open import open_file, open_folder
 
 logger = logging.getLogger(__name__)
 
@@ -45,17 +46,6 @@ def format_status_badge(status: str) -> str:
         return f"[dim]⏳ {status.upper()}[/dim]"
 
 
-def _format_time(ts: Any) -> str:
-    if not ts:
-        return "-"
-    try:
-        if isinstance(ts, (int, float)):
-            return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-        return str(ts)
-    except Exception:
-        return str(ts)
-
-
 class DownloadsScreen(Screen):
     """Live download progress panel with cancel/retry controls."""
 
@@ -65,7 +55,7 @@ class DownloadsScreen(Screen):
         self._completed_items: list[dict[str, Any]] = []
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield TopBar(t("nav_downloads"), t("ctx_downloads"))
         with Vertical(id="downloads-panel"):
             yield Static(t("active_downloads"), classes="panel-title")
             yield DataTable(id="downloads-table")
@@ -78,7 +68,7 @@ class DownloadsScreen(Screen):
                 yield Button(t("clear_completed"), id="btn-clear")
                 yield Button(f"▶ {t('play_file')}", id="btn-play-file")
                 yield Button(f"📁 {t('open_folder')}", id="btn-open-folder")
-        yield CustomFooter()
+        yield CustomFooter([("↑↓", t("hint_move")), ("tab", t("hint_field"))])
 
     def on_mount(self) -> None:
         main_table = self.query_one("#downloads-table", DataTable)
@@ -174,9 +164,7 @@ class DownloadsScreen(Screen):
             site = str(dl.get("site", "?"))
             size = str(dl.get("size", "-"))
             path = str(dl.get("path") or "-")
-            finished = _format_time(dl.get("end_time") or dl.get("last_update"))
-            # A file may legitimately appear more than once in history after it
-            # has been downloaded again. DataTable keys must still be unique.
+            finished = format_time(dl.get("end_time") or dl.get("last_update"))
             row_key = f"{dl.get('id') or 'completed'}:{row_index}"
             completed_table.add_row(dl_id, title, site, size, path, finished, key=row_key)
 

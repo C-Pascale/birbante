@@ -6,6 +6,10 @@
 {% block content %}
 <div class="cn-pad cn-seekpage">
 
+	{% for message in messages %}
+		<p class="cn-msg{% if message.tags == 'error' %} is-bad{% elif message.tags == 'warning' %} is-warn{% endif %}">{{ message }}</p>
+	{% endfor %}
+
 	{% comment %}
 		Il form va alla view `search` storica, che resta la sola a parlare coi
 		provider. Metodo GET perché quella view accetta query+site anche da
@@ -20,6 +24,7 @@
 			<button class="cn-cta" type="submit">Search</button>
 		</div>
 		<input type="hidden" name="site" id="cn-site" value="{{ all_token }}">
+		<input type="hidden" name="audio_language" value="{{ audio_language_config.selection }}">
 
 		{% comment %}
 			L'interruttore dei provider sta nella STESSA riga degli ambiti, non
@@ -48,6 +53,8 @@
 		</div>
 
 		<p class="cn-seek-hint" id="cn-scope-hint"></p>
+		<p class="cn-seek-hint cn-extra-line" id="cn-extra-line" hidden></p>
+		<p class="cn-seek-hint cn-extra-line" id="cn-login-line" hidden></p>
 
 		<div class="cn-opts cn-sitelist" id="cn-site-filter" hidden>
 			{% for s in sites %}
@@ -59,7 +66,7 @@
 
 	{% if not sites %}
 		<p class="cn-empty" style="padding-left:0">
-			No active providers. Check <code>VIBRAVID_DISABLED_SITES</code> in <code>.env</code>.
+			No active providers. Check <code>hidden_services</code> in <code>config.toml</code>.
 		</p>
 	{% endif %}
 </div>
@@ -67,9 +74,93 @@
 
 
 {% block scripts %}
+{# Le opzioni personalizzate (login.toml -> args) entrano come JSON, non interpolate in JS: sono testo scritto dall'utente. #}
+{{ site_extra_args|json_script:"cn-site-extra-args" }}
 <script>
 (function () {
 	"use strict";
+
+	var URL_CLI_OPTIONS = "{% url 'site_cli_options_schema' %}";
+	var extraLine = document.getElementById("cn-extra-line");
+	var loginLine = document.getElementById("cn-login-line");
+	var savedArgs = {};
+	try { savedArgs = JSON.parse(document.getElementById("cn-site-extra-args").textContent) || {}; }
+	catch (err) { savedArgs = {}; }
+	var schemaCache = {};
+	var shownSite = null;
+	var loginSeq = 0;
+
+	function describe(arg) {
+		if (arg.kind === "flag") return arg.flag;
+		if (arg.kind === "choice") return arg.flag + " {" + arg.choices.join(",") + "}";
+		if (arg.kind === "int") return arg.flag + " N";
+		return arg.flag + " " + String(arg.dest || "value").toUpperCase();
+	}
+
+	function paint(site, args) {
+		if (shownSite !== site) return;  // the user already picked something else
+		extraLine.textContent = "Custom arguments: ";
+		if (!args.length) extraLine.appendChild(document.createTextNode("none"));
+		args.forEach(function (arg, i) {
+			if (i) extraLine.appendChild(document.createTextNode(" · "));
+			var item = document.createElement("span");
+			item.textContent = describe(arg);
+			if (arg.help) item.title = arg.help;
+			extraLine.appendChild(item);
+		});
+		if (savedArgs[site]) extraLine.appendChild(document.createTextNode("  —  saved: " + savedArgs[site]));
+		extraLine.hidden = false;
+	}
+
+	function paintLogin(login) {
+		loginLine.textContent = "";
+		loginLine.classList.remove("is-ok", "is-missing");
+
+		if (!login) { loginLine.hidden = true; return; }
+		var needed = login.need === "required";
+		var label = needed ? "Need key for login: " : "Login (optional, works anonymous): ";
+		loginLine.appendChild(document.createTextNode(label));
+		var strong = document.createElement("b");
+		strong.textContent = needed ? "yes" : "no";
+		loginLine.appendChild(strong);
+		loginLine.appendChild(document.createTextNode(" · Present: "));
+		var state = document.createElement("b");
+		state.textContent = login.present ? "yes" : "no";
+		loginLine.appendChild(state);
+
+		if (!login.present && login.missing && login.missing.length)
+			loginLine.appendChild(document.createTextNode("  (missing: " + login.missing.join(", ") + ")"));
+
+		loginLine.title = (login.keys || []).map(function (k) {
+			return (k.present ? "✓ " : "✗ ") + k.key + (k.optional ? " (optional)" : "");
+		}).join("\n");
+
+		loginLine.classList.add(login.present ? "is-ok" : "is-missing");
+		loginLine.hidden = false;
+	}
+
+	function showLogin(site) {
+		var seq = ++loginSeq;
+		if (!site) { paintLogin(null); return; }
+		fetch(URL_CLI_OPTIONS + "?site=" + encodeURIComponent(site))
+			.then(function (r) { return r.json(); })
+			.then(function (data) { if (seq === loginSeq && shownSite === site) paintLogin(data && data.login); })
+			.catch(function () { if (seq === loginSeq) paintLogin(null); });
+	}
+
+	// Info only: the options this provider's CLI accepts (the same list as Settings -> Custom CLI options).
+	function showExtra(site) {
+		shownSite = site;
+		showLogin(site);
+		if (!site) { extraLine.hidden = true; extraLine.textContent = ""; return; }
+		if (schemaCache[site]) { paint(site, schemaCache[site]); return; }
+		extraLine.textContent = "Custom arguments: …";
+		extraLine.hidden = false;
+		fetch(URL_CLI_OPTIONS + "?site=" + encodeURIComponent(site))
+			.then(function (r) { return r.json(); })
+			.then(function (data) { schemaCache[site] = (data && data.args) || []; paint(site, schemaCache[site]); })
+			.catch(function () { schemaCache[site] = []; paint(site, []); });
+	}
 
 	var scopeRow = document.getElementById("cn-scope");
 	var siteRow  = document.getElementById("cn-site-filter");
@@ -105,6 +196,7 @@
 		press(scopeRow, b);
 		press(siteRow, null);
 		hidden.value = b.dataset.scope;
+		showExtra(null);
 
 		var n = narrow(b.dataset.cat);
 		hint.textContent = b.dataset.cat
@@ -120,6 +212,7 @@
 		press(scopeRow, null);
 		hidden.value = b.dataset.site;
 		hint.textContent = "Will search only on " + b.textContent.trim() + ".";
+		showExtra(b.dataset.site);
 	});
 
 	toggle.addEventListener("click", function () {

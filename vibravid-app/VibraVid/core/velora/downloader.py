@@ -2,7 +2,10 @@
 
 import asyncio
 import logging
+import signal
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -61,6 +64,9 @@ class MediaDownloader(
         manifest_refresh_fn=None,
         has_drm: bool = False,
         display_selected_only: bool = False,
+        ad_decision_fn=None,
+        stop_when=None,
+        live_tail_seconds: float | None = None,
     ) -> None:
         super().__init__(
             url=url,
@@ -76,12 +82,23 @@ class MediaDownloader(
             manifest_refresh_fn=manifest_refresh_fn,
             has_drm=has_drm,
             display_selected_only=display_selected_only,
+            ad_decision_fn=ad_decision_fn,
         )
         self.max_segments = max_segments
         self.max_time = max_time
+        self.stop_when = stop_when
+        self.live_tail_seconds = live_tail_seconds
+
+        # Live DASH mux shared by the track threads (see _live_mux_session()).
+        self._live_mux = None
+        self._live_mux_decided = False
+        self._live_mux_lock = threading.Lock()
+        self._live_aligner = None
+        self._live_aligner_decided = False
 
         # Cancellation
         self._stop_event: threading.Event = threading.Event()
+        self._abort_event: threading.Event = threading.Event()
         self._active_loops: list[asyncio.AbstractEventLoop] = []
         self._loops_lock: threading.Lock = threading.Lock()
 
@@ -91,7 +108,7 @@ class MediaDownloader(
         # Failed-segment accumulator
         self._failed_segments: list = []
         self._failed_segments_lock = threading.Lock()
-        self.missing_segments_count: int = 0
+        self.had_failed_segments: int = 0
 
         # Decryption-failure accumulator: per-track records for streams that are still encrypted after decrypt
         self.decrypt_failures: list = []
@@ -110,18 +127,31 @@ class MediaDownloader(
         self._streaming_mux_output_path: str | None = None
         self._streaming_mux_chapters: list = []
 
+        # Set via enable_relay_mux() for multi-manifest named-pipe live mux.
+        self._relay_mux_writer: Callable[[bytes], None] | dict[int, Callable[[bytes], None]] | None = None
+
         # Set by the video stream's own _download_stream_generic() call if the fast path
         # actually completed successfully.
         self.streaming_mux_result: str | None = None
-        
+
         # Set True by _try_start_streaming_mux_inner() if it injected the downloader's
         # queued chapters into the same ffmpeg pass -- lets the caller (BaseDownloader._merge_files)
         # skip the separate mkvmerge/ffmpeg _inject_chapters() post-processing step.
         self.streaming_mux_chapters_injected: bool = False
 
+    @staticmethod
+    def all_support_live_decryption(streams) -> bool:
+        """True when every video/audio stream is truly segmented. Subtitles don't count: a single-file VTT never goes through the live pipeline (its own download stays on the post-download path, see _download_stream) and must not take the video/audio off it."""
+        media = [s for s in streams if s.type != "subtitle"]
+        return bool(media) and all(getattr(s, "supports_live_decryption", False) for s in media)
+
     def enable_streaming_mux(self, output_path: str, chapters: list | None = None) -> None:
         self._streaming_mux_output_path = output_path
         self._streaming_mux_chapters = list(chapters or [])
+
+    def enable_relay_mux(self, writer_fn: "Callable[[bytes], None] | dict[int, Callable[[bytes], None]]") -> None:
+        """Route this downloader's decoded chunks to *writer_fn* (named-pipe relay)."""
+        self._relay_mux_writer = writer_fn
 
     def _track_done_event(self, task_key: str) -> threading.Event:
         with self._track_done_lock:
@@ -152,19 +182,30 @@ class MediaDownloader(
             return set()
         return {str(k).lower() for k in kids if k}
 
+    def _recover_wrong_key(self, kids, try_keys: Callable[[list[str]], tuple[bool, str | None]]) -> bool:
+        """After a "key is wrong" verdict: let key_fallback try the other vaults' keys, then the CDM, re-running *try_keys* on the same file. True (self.key updated) once one passes."""
+        if self.key_fallback is None:
+            return False
+        if not self.key_fallback.recover(kids, self.key, try_keys):
+            return False
+        with self._key_swap_lock:
+            self.key = self.key_fallback.apply(self.key)
+        return True
+
     def _register_wrong_key(self, kids, license_url: str | None = None, pssh: str | None = None) -> None:
         """Mark the given KID(s) as having been proven wrong-key, and notify all connected vaults."""
         kids = {str(k).lower() for k in (kids or []) if k}
         if not kids:
             return
-        
+
         with self._wrong_key_kids_lock:
             new = kids - self._wrong_key_kids
             self._wrong_key_kids |= kids
-        
+
         if new:
             logger.error(f"Wrong key confirmed for KID(s) {sorted(new)} -- terminating download/decrypt for all tracks sharing them")
-            self._report_wrong_key_to_vaults(new, license_url, pssh)
+            if self.key_fallback is None:
+                self._report_wrong_key_to_vaults(new, license_url, pssh)
 
     def _report_wrong_key_to_vaults(self, kids: set[str], license_url: str | None, pssh: str | None) -> None:
         """Fire-and-forget: tell each connected vault about the confirmed-wrong (kid, key) pairs."""
@@ -204,6 +245,8 @@ class MediaDownloader(
 
         self._promote_hls_subtitles_to_external()
         self._prepare_labels()
+        if self.download_id:
+            download_tracker.update_selected_tracks(self.download_id, self.streams)
 
         selected_media = [
             s
@@ -212,7 +255,7 @@ class MediaDownloader(
             and not s.is_external
             and s.type in ("video", "audio", "subtitle")
         ]
-        all_support_live = all(s.supports_live_decryption for s in selected_media) if selected_media else False
+        all_support_live = self.all_support_live_decryption(selected_media)
         flux_available = bool(get_flux_path())
 
         # Live (in-flight) decryption is automatic: it engages whenever every
@@ -221,8 +264,13 @@ class MediaDownloader(
         # post-download decrypt pass if the first init turns out not to be a valid
         # ftyp+moov, so there is no config knob to get wrong.
         if all_support_live and selected_media and flux_available and not context_tracker.skip_decrypt:
-            self._session_live_decrypt = True
-            logger.info("All selected streams support live decryption — using in-flight decryption.")
+            from VibraVid.core.downloader.util.live_switches import live_decrypt_allowed
+
+            if live_decrypt_allowed(self.site_name):
+                self._session_live_decrypt = True
+                logger.info("All selected streams support live decryption — using in-flight decryption.")
+            else:
+                logger.info("In-flight decryption is not switched on (process.live_decrypt, DOWNLOAD.use_live_decrypt, or --no-live-decrypt) — decrypting after the download.")
 
         ext_result: dict[str, Any] = {"ext_subs": [], "ext_auds": []}
         spawned_threads: list[threading.Thread] = []
@@ -238,6 +286,10 @@ class MediaDownloader(
 
                 ext_loop = asyncio.new_event_loop()
                 self._register_loop(ext_loop)
+                try:
+                    signal.set_wakeup_fd(-1)
+                except Exception:
+                    pass
                 _parent_http_version = context_tracker.http_version
 
                 def _run_externals() -> None:
@@ -272,6 +324,8 @@ class MediaDownloader(
                 _parent_skip_decrypt = context_tracker.skip_decrypt
                 _parent_no_livemux = context_tracker.no_livemux
                 _parent_force_livemux = context_tracker.force_livemux
+                _parent_no_live_decrypt = context_tracker.no_live_decrypt
+                _parent_site_name = context_tracker.site_name
                 _parent_no_concurrent = context_tracker.no_concurrent
                 _parent_log_engine_output = context_tracker.log_engine_output
 
@@ -279,6 +333,8 @@ class MediaDownloader(
                     context_tracker.skip_decrypt = _parent_skip_decrypt
                     context_tracker.no_livemux = _parent_no_livemux
                     context_tracker.force_livemux = _parent_force_livemux
+                    context_tracker.no_live_decrypt = _parent_no_live_decrypt
+                    context_tracker.site_name = _parent_site_name
                     context_tracker.no_concurrent = _parent_no_concurrent
                     context_tracker.log_engine_output = _parent_log_engine_output
                     context_tracker.http_version = _parent_http_version
@@ -286,6 +342,7 @@ class MediaDownloader(
                         self._download_stream(s, bar_manager)
                     except Exception as exc:
                         logger.error(f"Stream download error ({s.type}/{s.language}): {exc}", exc_info=True)
+                        self._record_track_done(self._stream_task_key(s), None)
 
                 # Live recordings can legitimately run far longer than join_interruptible's default 2h hard_timeout
                 is_live_session = any(getattr(s, "is_live", False) for s in selected_media)
@@ -354,19 +411,21 @@ class MediaDownloader(
             if self.download_id:
                 download_tracker.request_stop(self.download_id)
 
-            console.print("\n[yellow]Stopping — finishing the current segment and merging what was downloaded...")
+            console.print("\n[yellow]Stopping — finishing the current segment and merging what was downloaded... (Ctrl+C again to abort without merging)")
             logger.info("KeyboardInterrupt: waiting for stream threads to finish merging before returning")
 
-            for t in spawned_threads:
-                if t.is_alive():
-                    t.join(timeout=30.0)
+            if not self._wait_after_interrupt(spawned_threads):
+                console.print("\n[red]Aborted — merge skipped.")
+                logger.warning("Second KeyboardInterrupt: aborting without merging")
+                return {"error": "cancelled"}
 
             ext_subs = ext_result.get("ext_subs", [])
             ext_auds = ext_result.get("ext_auds", [])
 
         if self._failed_segments:
-            self.missing_segments_count += sum(len(failed) for _, failed in self._failed_segments)
             print_failed_segments_report(self._failed_segments)
+            with self._failed_segments_lock:
+                self.had_failed_segments = sum(len(failed) for _, failed in self._failed_segments)
             self._failed_segments.clear()
 
         self.status = self._build_status(ext_subs, ext_auds)
@@ -384,6 +443,33 @@ class MediaDownloader(
             return {"error": "cancelled"}
 
         return self.status
+
+    def _wait_after_interrupt(self, threads: list[threading.Thread], max_wait: float = 900.0, poll: float = 0.25, notice_every: float = 5.0) -> bool:
+        """Let the stream threads finish after the first Ctrl+C (a big video needs time to finalize) and return True once they all have."""
+        started = time.monotonic()
+        next_notice = started + notice_every
+        try:
+            while True:
+                alive = [t for t in threads if t.is_alive()]
+                if not alive:
+                    return True
+
+                now = time.monotonic()
+                if now - started >= max_wait:
+                    console.print(f"\n[red]{len(alive)} track(s) still running after {max_wait:.0f}s: not merging, the partial files are kept.")
+                    break
+                if now >= next_notice:
+                    console.print(f"\n[yellow]Finalizing {len(alive)} track(s)... (Ctrl+C again to abort without merging)")
+                    next_notice = now + notice_every
+                alive[0].join(timeout=poll)
+        except KeyboardInterrupt:
+            pass
+
+        self._abort_event.set()
+        self._cancel_all_loops()
+        if self.download_id:
+            download_tracker.request_stop(self.download_id)
+        return False
 
     def _register_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         with self._loops_lock:
@@ -405,7 +491,18 @@ class MediaDownloader(
                     pass
 
     def _stop_check(self) -> bool:
-        return self._stop_event.is_set() or bool(self.download_id and download_tracker.is_stopped(self.download_id))
+        return self._stop_event.is_set() or bool(self.download_id and download_tracker.is_stopped(self.download_id)) or self.is_stop_when_met()
+
+    def is_stop_when_met(self) -> bool:
+        """True once the caller's ``stop_when`` callable says the live is over (a failing callable never stops the download)."""
+        if self.stop_when is None:
+            return False
+        
+        try:
+            return bool(self.stop_when())
+        except Exception:
+            logger.debug("stop_when callback failed (ignored)", exc_info=True)
+            return False
 
     def _run_dl(
         self,
@@ -477,12 +574,16 @@ class MediaDownloader(
                 "headers": headers,
                 "tasks": tasks,
             }
+            use_curl_cffi = config_manager.config.get_bool("DOWNLOAD", "use_curl_cffi_segments")
+            max_speed_bps = int(config_manager.config.get_float("DOWNLOAD", "max_speed_mbps", default=0.0) * 1_000_000)
+            if max_speed_bps > 0:
+                plan["max_speed_bytes_per_sec"] = max_speed_bps
+
             if stream is not None and not stream.estimated_size:
                 stream.compute_estimated_size()
-            
+
             known_total = int(getattr(stream, "estimated_size", 0) or 0) if stream else 0
             known_exact = bool(getattr(stream, "estimated_size_exact", False)) if stream else True
-            use_curl_cffi = config_manager.config.get_bool("DOWNLOAD", "use_curl_cffi_segments")
             backend = run_download_plan_curl_cffi if use_curl_cffi else run_download_plan
             results = backend(plan, progress_cb=progress_cb, event_cb=event_cb, stop_check=stop_check or self._stop_check, known_total=known_total, known_exact=known_exact)
             return [Path(item["path"]) for item in results if item.get("path")]

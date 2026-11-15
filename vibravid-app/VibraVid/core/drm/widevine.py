@@ -3,13 +3,15 @@
 import base64
 import json
 import logging
+import os
 from collections.abc import Callable
 
 from rich.console import Console
 
 from VibraVid.core.decryptor import KeysManager
-from VibraVid.core.drm.system import accumulate_content_key, normalize_kid
-from VibraVid.setup import binary_paths, get_info_wvd
+from VibraVid.core.drm.cdm.remote.remote_cdm_api import RemoteCdmApi, build_remote_cdm
+from VibraVid.core.drm.system import accumulate_content_key, cdm_load_line, normalize_kid
+from VibraVid.setup import binary_paths, read_device_wvd
 from VibraVid.utils.http_client import create_client
 
 console = Console()
@@ -21,12 +23,14 @@ def get_widevine_keys(
     license_url: str,
     cdm_device_path: str = None,
     cdm_remote_api: list[str] = None,
+    cdm_local: dict = None,
     headers: dict = None,
     key: str = None,
     license_data: dict = None,
     license_certificate: str = None,
-    prefer_remote_cdm: bool = True,
     license_request_fn: Callable[[bytes, dict], bytes] | None = None,
+    cdm_origin: str | None = None,
+    fresh_license: bool = False,
 ):
     """
     Extract Widevine CONTENT keys (KID/KEY) from a license.
@@ -36,16 +40,17 @@ def get_widevine_keys(
         license_url (str): Widevine license URL.
         cdm_device_path (str): Path to local CDM file (device.wvd). Optional if using remote.
         cdm_remote_api (list[str]): Remote CDM API config. Optional if using local device.
+        cdm_local (dict): A DRM.local_cdm block (+ its "id"): a Device built in memory, no .wvd needed.
         headers (dict): Optional HTTP headers for the license request (from fetch).
         key (str): Optional raw license data to bypass HTTP request.
         license_data (dict): Optional pre-fetched license data.
         license_certificate (str): Optional base64-encoded SignedMessage for CDM Privacy Mode. If None or empty, set_service_certificate is not called.
-        prefer_remote_cdm (bool): Prefer remote CDM over local. If True and remote config missing, raises error instead of fallback.
         license_request_fn (Callable[[bytes, dict], bytes]): Optional callback that takes the raw
           challenge bytes and the current pssh_list item ({'pssh', 'kid', 'type'}) being licensed,
           and returns the raw license bytes. When provided, the built-in HTTP POST to license_url
           is bypassed — used by services whose license endpoint is a custom signed API call rather
           than a plain POST, and/or needs per-KID request data.
+        cdm_origin (str): Optional note on why this CDM was picked (login.toml, config.toml, search ...), printed after the CDM is loaded.
 
     Returns:
         list: List of strings "KID:KEY" (only CONTENT keys) or None if error.
@@ -54,45 +59,36 @@ def get_widevine_keys(
         manual = KeysManager(key)
         return manual if manual else None
 
-    # Check if we have either local or remote CDM
     cdm_remote_api = cdm_remote_api if cdm_remote_api else None
-    if prefer_remote_cdm and cdm_remote_api is None:
-        logger.error("Widevine: prefer_remote_cdm=true but no remote CDM config found")
+    if cdm_device_path is None and cdm_remote_api is None and not cdm_local:
+        logger.error("Widevine: no CDM configured (no .wvd file and no remote CDM)")
         console.print(
-            "[red]Error: prefer_remote_cdm=true but no remote CDM config found. Database lookup will continue."
-            f"\n[yellow]If no database key exists, place device.wvd in:[/] [white]{binary_paths.get_binary_directory()}[/white]"
+            "[red]Error: no Widevine CDM configured. Database lookup will continue."
+            f"\n[yellow]If no database key exists, place a .wvd in:[/] [white]{binary_paths.get_wvd_directory()}[/white]"
+            "[yellow] or set [white]cdm[/white] in config.toml (section DRM)."
         )
 
         # Return None here to skip CDM extraction but allow database lookup in manager._resolve_keys
         return None
 
-    if not prefer_remote_cdm and cdm_device_path is None:
-        logger.error("Widevine: prefer_remote_cdm=false but no local CDM device found")
-        console.print(
-            "[red]Error: prefer_remote_cdm=false but no local CDM device found. Database lookup will continue."
-            f"\n[yellow]If no database key exists, place device.wvd in:[/] [white]{binary_paths.get_binary_directory()}[/white]"
-        )
-
-        # Return None here to skip CDM extraction but allow database lookup in manager._resolve_keys
-        return None
-
-    if cdm_device_path is None and cdm_remote_api is None:
-        logger.error("Must provide either cdm_device_path or cdm_remote_api")
-        console.print(
-            "[red]Error: Must provide either cdm_device_path or cdm_remote_api."
-            f"\n[yellow]Place device.wvd in:[/] [white]{binary_paths.get_binary_directory()}[/white]"
-        )
-        return None
+    if cdm_remote_api is not None:
+        cdm_device_path = None  # a remote CDM was chosen explicitly: a local device file must not win over it
+        cdm_local = None
+    elif cdm_local:
+        cdm_device_path = None  # a local_cdm block was chosen explicitly: a plain device file must not win over it
 
     return _get_widevine_keys(
         pssh_list,
         license_url,
         cdm_device_path,
         cdm_remote_api,
+        cdm_local,
         headers,
         license_data,
         license_certificate,
         license_request_fn,
+        cdm_origin,
+        fresh_license,
     )
 
 
@@ -101,28 +97,37 @@ def _get_widevine_keys(
     license_url: str,
     cdm_device_path: str,
     cdm_remote_api: list[str],
+    cdm_local: dict = None,
     headers: dict = None,
     license_data: dict = None,
     license_certificate: str = None,
     license_request_fn: Callable[[bytes, dict], bytes] | None = None,
+    cdm_origin: str | None = None,
+    fresh_license: bool = False,
 ):
-    """Extract Widevine keys using local or remote CDM device."""
+    """Extract Widevine keys using local or remote CDM device. *fresh_license*: a remote CDM API must not answer from its own key cache."""
     if license_url is None and license_request_fn is None:
         logger.error("Widevine: no license_url and no license_request_fn — cannot request a license, skipping CDM")
         console.print("[red]No license URL and no custom license request function — skipping CDM extraction.")
         return None
 
     from pywidevine.cdm import Cdm
-    from pywidevine.device import Device, DeviceTypes
+    from pywidevine.device import Device
     from pywidevine.pssh import PSSH
-    from pywidevine.remotecdm import RemoteCdm
 
     device = None
     cdm = None
 
     # Initialize device
     if cdm_device_path is not None:
-        console.print(f"\n{get_info_wvd(cdm_device_path)}")
+        detail = None
+        try:
+            info = read_device_wvd(cdm_device_path)
+            logger.info(f"Widevine device {cdm_device_path}: {info}")
+            detail = ("SysID", info["system_id"]) if info else None
+        except Exception:
+            logger.debug("Widevine device details unavailable", exc_info=True)  # a bad file is reported by the load below
+        console.print(f"\n{cdm_load_line(os.path.basename(cdm_device_path), cdm_origin, detail)}")
         try:
             device = Device.load(cdm_device_path)
             cdm = Cdm.from_device(device)
@@ -130,18 +135,21 @@ def _get_widevine_keys(
             logger.error(f"Error loading local CDM device: {e}")
             console.print(f"[red]Error loading local CDM device: {e}")
             return None
-    else:
-        console.print("[cyan]Using remote CDM.")
+    elif cdm_local:
+        console.print(f"\n{cdm_load_line('local:' + str(cdm_local.get('id', '?')), cdm_origin)}")
         try:
-            if cdm_remote_api["device_type"] == "ANDROID":
-                cdm_remote_api["device_type"] = DeviceTypes.ANDROID
-            elif cdm_remote_api["device_type"] == "CHROME":
-                cdm_remote_api["device_type"] = DeviceTypes.CHROME
-            else:
-                logger.error(f"Unsupported remote CDM device type: {cdm_remote_api['device_type']}")
-                console.print(f"[red]Unsupported remote CDM device type: {cdm_remote_api['device_type']}")
-                return None
-            cdm = RemoteCdm(**cdm_remote_api)
+            from VibraVid.core.drm.cdm.local.local_cdm import build_local_device
+
+            device = build_local_device(cdm_local)
+            cdm = Cdm.from_device(device)
+        except Exception as e:
+            logger.error(f"Error loading local CDM device: {e}")
+            console.print(f"[red]Error loading local CDM device: {e}")
+            return None
+    else:
+        console.print(f"\n{cdm_load_line('remote ' + str(cdm_remote_api.get('device_name', '?')), cdm_origin)}")
+        try:
+            cdm = build_remote_cdm(cdm_remote_api, "widevine")
         except Exception as e:
             logger.error(f"Error initializing remote CDM: {e}")
             console.print(f"[red]Error initializing remote CDM: {e}")
@@ -158,6 +166,8 @@ def _get_widevine_keys(
         except Exception as e:
             logger.error(f"Failed to set service certificate: {e}")
             console.print(f"[yellow]Warning: Failed to set service certificate: {e}")
+    elif isinstance(cdm, RemoteCdmApi):
+        cdm.set_service_certificate(session_id, None)  # default privacy certificate for L1/L2
 
     all_content_keys = []
     extracted_kids = set()
@@ -176,7 +186,14 @@ def _get_widevine_keys(
             console.print(f"[red]{type_info} [cyan](PSSH: [yellow]{pssh[:30]}...[cyan] KID: [red]{kid_info})")
 
             # Create license challenge
-            challenge = cdm.get_license_challenge(session_id, PSSH(pssh))
+            if isinstance(cdm, RemoteCdmApi) and kid_info and kid_info != "n/a":
+                cdm.set_required_kids([kid_info], session_id)
+            challenge = cdm.get_license_challenge(session_id, PSSH(pssh), **({"ask_cache": False} if fresh_license and isinstance(cdm, RemoteCdmApi) else {}))
+            if not challenge and isinstance(cdm, RemoteCdmApi):
+                for key_obj in cdm.get_keys(session_id):
+                    if key_obj.type == "CONTENT":
+                        accumulate_content_key(all_content_keys, extracted_kids, key_obj.kid.hex, key_obj.key.hex())
+                continue
 
             # Custom license request (service-supplied): bypass the built-in HTTP POST.
             if license_request_fn is not None:

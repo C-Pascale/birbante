@@ -5,12 +5,13 @@ import functools
 import json
 import logging
 import os
+import threading
 import urllib.request
 from contextlib import asynccontextmanager, contextmanager
 
 import ua_generator
 from curl_cffi import requests
-from curl_cffi.const import CurlHttpVersion
+from curl_cffi.const import CurlECode, CurlHttpVersion, CurlOpt
 from curl_cffi.requests.impersonate import REAL_TARGET_MAP
 
 from VibraVid.utils import config_manager
@@ -120,6 +121,13 @@ def get_proxy_url() -> str | None:
     return proxies.get("https") or proxies.get("http") or next(iter(proxies.values()), None)
 
 
+def _resolve_session_proxies(proxies: dict[str, str] | None) -> dict[str, str]:
+    """Explicit proxies, else the configured ones, else empty strings: libcurl would otherwise fall back to HTTP(S)_PROXY from the environment."""
+    if proxies is not None:
+        return proxies
+    return _get_proxies() or {"http": "", "https": ""}
+
+
 def _default_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     headers = {}
 
@@ -172,9 +180,7 @@ def create_client(
     session.timeout = timeout if timeout is not None else _get_timeout()
     session.verify = _resolve_verify(verify)
 
-    proxy_value = proxies if proxies is not None else _get_proxies()
-    if proxy_value:
-        session.proxies = proxy_value
+    session.proxies = _resolve_session_proxies(proxies)
 
     if http2:
         session.http_version = CurlHttpVersion.V2TLS
@@ -187,6 +193,29 @@ def create_client(
     session.allow_redirects = follow_redirects
 
     return session
+
+
+class SharedSession:
+    def __init__(self, factory=create_client):
+        self._factory = factory
+        self._session = None
+        self._lock = threading.Lock()
+
+    def get(self) -> requests.Session:
+        with self._lock:
+            if self._session is None:
+                self._session = self._factory()
+            return self._session
+
+    def drop(self, session: requests.Session) -> None:
+        """Forget *session* after a transport error so the next call starts from a fresh connection."""
+        with self._lock:
+            if self._session is session:
+                self._session = None
+        try:
+            session.close()
+        except Exception:
+            pass
 
 
 def get_with_retry(session: requests.Session, url: str, retries: int | None = None, **kwargs) -> requests.Response:
@@ -211,6 +240,12 @@ def get_with_retry(session: requests.Session, url: str, retries: int | None = No
 
         if attempt >= retries:
             raise exc
+        code = getattr(exc, "code", None)
+        if code in {CurlECode.COULDNT_RESOLVE_HOST, CurlECode.COULDNT_RESOLVE_PROXY} or (
+            code == CurlECode.OPERATION_TIMEDOUT and "resolv" in str(exc).lower()
+        ):
+            # libcurl 8.16–8.21 caches transient DNS failures; retry the resolver itself.
+            session.curl.setopt(CurlOpt.DNS_CACHE_TIMEOUT, 0)
         logger.debug(f"GET {url} failed ({exc}), retry {attempt + 1}/{retries}")
         time.sleep(min(0.5 * (attempt + 1), 2.0))
 
@@ -343,9 +378,7 @@ async def create_async_client(
     session.timeout = timeout if timeout is not None else _get_timeout()
     session.verify = _resolve_verify(verify)
 
-    proxy_value = proxies if proxies is not None else _get_proxies()
-    if proxy_value:
-        session.proxies = proxy_value
+    session.proxies = _resolve_session_proxies(proxies)
 
     if http2:
         session.http_version = CurlHttpVersion.V2TLS
@@ -378,7 +411,7 @@ def get_userAgent() -> str:
 
 
 def get_headers() -> dict:
-    return ua.headers.get()
+    return dict(ua.headers.get())
 
 
 def get_my_location() -> dict:

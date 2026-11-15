@@ -1,5 +1,6 @@
 # 06.06.25
 
+import logging
 import os
 import sys
 from datetime import datetime
@@ -90,6 +91,7 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "searchapp.apps.SearchappConfig",
+    "scheduleapp.apps.ScheduleappConfig",
 ]
 
 MIDDLEWARE = [
@@ -98,6 +100,7 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "searchapp.middleware.LoginRequiredMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
@@ -116,6 +119,8 @@ TEMPLATES = [
                 "django.contrib.auth.context_processors.auth",
                 "django.contrib.messages.context_processors.messages",
                 "searchapp.context_processors.version_context",
+                "searchapp.context_processors.i18n_context",
+                "searchapp.context_processors.audio_language_context",
                 "searchapp.context_processors.active_downloads_context",
                 "searchapp.context_processors.arr_stack_context",
             ],
@@ -147,6 +152,9 @@ CSRF_TRUSTED_ORIGINS = _env_list("CSRF_TRUSTED_ORIGINS")
 USE_X_FORWARDED_HOST = _env_flag("USE_X_FORWARDED_HOST", False)
 CSRF_COOKIE_SECURE = _env_flag("CSRF_COOKIE_SECURE", False)
 SESSION_COOKIE_SECURE = _env_flag("SESSION_COOKIE_SECURE", False)
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+LOGIN_URL = "/login/"
 
 if _env_flag("SECURE_PROXY_SSL_HEADER_ENABLED", False):
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
@@ -170,6 +178,9 @@ try:
 except Exception:
     _VIBRAVID_LOG_LEVEL = "INFO"
 
+if not isinstance(logging.getLevelName(_VIBRAVID_LOG_LEVEL), int):
+    _VIBRAVID_LOG_LEVEL = "INFO"
+
 _VV_LOG_DIR = PROJECT_ROOT / ".cache" / "logs"
 try:
     _VV_LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -191,10 +202,19 @@ LOGGING = {
             "datefmt": "%H:%M:%S",
         },
     },
+    "filters": {
+        "arr_no_item": {"()": "searchapp.arr.item_log.NoItemFilter"},
+    },
     "handlers": {
         "console": {
             "class": "logging.StreamHandler",
             "formatter": "verbose",
+            "stream": "ext://sys.stderr",
+        },
+        "arr_console": {
+            "class": "logging.StreamHandler",
+            "formatter": "verbose",
+            "filters": ["arr_no_item"],
             "stream": "ext://sys.stderr",
         },
         "vibravid_file": {
@@ -206,14 +226,17 @@ LOGGING = {
             "encoding": "utf-8",
         },
         "arr_file": {
-            "class": "logging.FileHandler",
+            "class": "logging.handlers.RotatingFileHandler",
             "formatter": "verbose",
+            "filters": ["arr_no_item"],
             "filename": os.path.join(
                 PROJECT_ROOT,
                 ".cache",
                 "arr",
                 datetime.now().strftime("arr_%Y%m%d_%H%M%S.log"),
             ),
+            "maxBytes": 10 * 1024 * 1024,
+            "backupCount": 5,
             "encoding": "utf-8",
         },
     },
@@ -233,8 +256,8 @@ LOGGING = {
             "propagate": False,
         },
         "ARR": {
-            "handlers": ["console", "arr_file"],
-            "level": "INFO",
+            "handlers": ["arr_console", "arr_file"],
+            "level": os.environ.get("DJANGO_LOG_LEVEL", _VIBRAVID_LOG_LEVEL),
             "propagate": False,
         },
     },

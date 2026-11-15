@@ -1,7 +1,7 @@
 # 2.03.26
 
 import glob
-import json
+import hashlib
 import logging
 import os
 import re
@@ -13,25 +13,34 @@ from typing import NamedTuple
 
 from rich.console import Console
 
-from VibraVid.core.downloader._media_tokens import MEDIA_PLACEHOLDERS, strip_media_tokens
+from VibraVid.core.downloader._media_tokens import MEDIA_PLACEHOLDERS, media_token_values, strip_media_tokens
+from VibraVid.core.downloader.drm_keys import build_key_fallback
+from VibraVid.core.downloader.util.live_switches import (
+    any_selected_encrypted,
+    live_decrypt_allowed,
+    live_mux_allowed,
+    live_mux_opted_out,
+)
 from VibraVid.core.muxing import (
     build_hybrid_output,
     embed_poster,
     inject_chapters,
     join_media,
     probe_media_file,
+    retag_file,
 )
 from VibraVid.core.muxing.helper.audio import audio_ext_for_codec
 from VibraVid.core.muxing.helper.video import get_media_metadata
 from VibraVid.core.muxing.helper.video.hybrid import download_other_tracks
 from VibraVid.core.ui.tracker import context_tracker, download_tracker
+from VibraVid.core.utils.media_players import MediaPlayers
+from VibraVid.core.utils.track_order import effective_select_filter, order_tracks
+from VibraVid.core.velora.downloader import MediaDownloader
 from VibraVid.services._base.sidecars import Sidecars
-from VibraVid.services._base.site_loader import load_search_functions
 from VibraVid.setup import get_ffmpeg_path
 from VibraVid.utils import config_manager, os_manager
 from VibraVid.utils.hooks import execute_hooks
-from VibraVid.utils.proc import run_logged
-from VibraVid.utils.storage_upload.hook import is_cached, try_fetch, upload_after
+from VibraVid.utils.system.proc import run_logged
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -40,12 +49,16 @@ EXTENSION_OUTPUT = config_manager.config.get("PROCESS", "extension")
 MERGE_SUBTITLES = config_manager.config.get_bool("PROCESS", "merge_subtitle")
 MERGE_AUDIO = config_manager.config.get_bool("PROCESS", "merge_audio")
 CLEANUP_TMP = config_manager.config.get_bool("DOWNLOAD", "cleanup_tmp_folder")
-DEBUG_TRACK_JSON = config_manager.config.get_bool("DEFAULT", "debug_track_json")
 DELAY_SS = config_manager.config.get_int("DOWNLOAD", "delay_after_download")
 MUX_ENGINE = config_manager.config.get("PROCESS", "engine", default="ffmpeg")
 
 
-_written_track_files: list[str] = []
+class DownloadCancelled(RuntimeError):
+    """User-initiated abort (Ctrl+C): unwinds straight to the CLI for a clean exit with no traceback."""
+
+
+class DownloadFailed(RuntimeError):
+    """Expected failure (e.g. every episode of a season failed): the CLI prints the message only, no traceback."""
 
 
 class DownloadResult(NamedTuple):
@@ -74,40 +87,10 @@ class DownloadResult(NamedTuple):
         return cls(str(result), False, None)
 
 
-def get_written_track_files() -> list[str]:
-    """Paths of every TRACKS_JSON file written so far this run (see _append_tracks_json)."""
-    return list(dict.fromkeys(_written_track_files))
-
-
-def _append_tracks_json(payload: dict, service: str, media_type: str, title: str) -> None:
-    """Write *payload* to a JSON file under .cache/logs, named ``<service>_<type>_<title>.json``."""
-    try:
-        log_dir = Path(config_manager.base_path or ".") / ".cache" / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-
-        parts = [service or "unknown", media_type or "Film", title or payload.get("name") or "output"]
-        safe_name = re.sub(r'[\\/:*?"<>|]+', "_", "_".join(p for p in parts if p))
-        safe_name = re.sub(r"\s+", "_", safe_name).strip("_") or "output"
-
-        track_file = log_dir / f"{safe_name}.json"
-
-        entries = []
-        if track_file.exists():
-            try:
-                entries = json.loads(track_file.read_text(encoding="utf-8"))
-                if not isinstance(entries, list):
-                    entries = []
-            except Exception:
-                entries = []
-
-        entries.append(payload)
-        track_file.write_text(json.dumps(entries, indent=4, ensure_ascii=False), encoding="utf-8")
-        _written_track_files.append(str(track_file))
-    except Exception as e:
-        logger.error(f"Could not write TRACKS_JSON file: {e}")
-
-
 class BaseDownloader:
+    # True for protocols whose encrypted tracks the chunks pipe (flux --chunks | ffmpeg) can mux without live decrypt.
+    supports_chunks_pipe = False
+
     def __init__(self, output_path: str, temp_suffix: str, sanitize_path: bool = True, **kwargs):
         """Common initialisation shared by DASH / HLS / ISM sub-classes."""
         if not output_path:
@@ -146,10 +129,32 @@ class BaseDownloader:
         self.copied_audios = []
         self.audio_only = False
 
+    @staticmethod
+    def _local_temp_dir(directory: str, name: str) -> str | None:
+        """``<temp_root>/<hash of the output folder>/<name>`` when VIBRAVID_TEMP_DIR or DOWNLOAD.temp_root names a writable folder, else None (the temp folder stays next to the output). The hash keeps the path stable for resuming and apart for two titles with the same name."""
+        root = str(os.environ.get("VIBRAVID_TEMP_DIR") or config_manager.config.get("DOWNLOAD", "temp_root", default="") or "").strip()
+        if not root:
+            return None
+
+        parent = os.path.join(root, hashlib.sha1(os.path.abspath(directory).encode("utf-8")).hexdigest()[:8])
+        try:
+            os.makedirs(parent, exist_ok=True)
+            if not os.access(parent, os.W_OK):
+                raise OSError("not writable")
+        except OSError as exc:
+            logger.warning(f"DOWNLOAD.temp_root {root!r} is not usable ({exc}): the temporary files stay next to the output")
+            return None
+        return os.path.join(parent, name)
+
     def _resolve_temp_dir(self, temp_suffix: str) -> str:
         """Path of the scratch directory for segments, muxing leftovers and subtitles."""
         directory = os.path.dirname(self.output_path)
-        temp_dir = os.path.join(directory, "." + self.filename_base + temp_suffix)
+        name = "." + self.filename_base + temp_suffix
+        local_dir = self._local_temp_dir(directory, name)
+        if local_dir:
+            return local_dir
+
+        temp_dir = os.path.join(directory, name)
 
         # Adopt a temp dir left by a pre-dot-prefix version so its segments stay resumable.
         legacy_dir = os.path.join(directory, self.filename_base + temp_suffix)
@@ -205,21 +210,6 @@ class BaseDownloader:
             return path.resolve().as_uri()
         return stripped
 
-    def _build_other_tracks(self) -> list:
-        """Return the normalized list of extra tracks attached to this download."""
-        other_tracks = []
-        for track in list(getattr(self, "other_tracks", []) or []):
-            if not isinstance(track, dict):
-                continue
-            normalized_track = {
-                "type": track.get("type"),
-                "url": track.get("url"),
-                "language": track.get("language"),
-            }
-            if normalized_track["type"] and normalized_track["url"]:
-                other_tracks.append(normalized_track)
-        return other_tracks
-
     def _format_keys(self, keys: list) -> list:
         """Return DRM keys formatted as ``kid:key`` strings."""
         formatted_keys = []
@@ -229,59 +219,6 @@ class BaseDownloader:
             else:
                 formatted_keys.append(str(k))
         return formatted_keys
-
-    def _build_download_cmd(self, name: str, manifest_url: str, formatted_keys: list) -> str:
-        """Build a ready-to-run ``python manual.py --down`` command that re-downloads this video"""
-        if not manifest_url:
-            return ""
-
-        safe_name = re.sub(r'[\\/:*?"<>|]+', "_", (name or "output")).strip() or "output"
-        parts = [f"python manual.py --down '{manifest_url}'"]
-        for k in formatted_keys:
-            parts.append(f"--key {k}")
-
-        parts.append(f"-o '{safe_name}'")
-        return " ".join(parts)
-
-    def _build_tracks_desc(self, streams: list) -> str:
-        """Human-readable summary of tracks"""
-        video_res: list[str] = []
-        audio_langs: list[str] = []
-        sub_langs: list[str] = []
-
-        for stream in streams or []:
-            stype = getattr(stream, "type", "")
-            if stype == "video":
-                if not getattr(stream, "selected", False):
-                    continue
-                res = getattr(stream, "resolution", "")
-                codec = stream.get_short_codec() if hasattr(stream, "get_short_codec") else ""
-                bitrate = ""
-                if hasattr(stream, "bitrate_display"):
-                    bitrate = stream.bitrate_display if stream.bitrate else ""
-                elif hasattr(stream, "bandwidth"):
-                    bw = stream.bandwidth
-                    bitrate = "" if bw in ("0 bps", "N/A") else bw
-                label = " ".join(p for p in (res, codec, bitrate) if p)
-                if label and label not in video_res:
-                    video_res.append(label)
-            elif stype == "audio":
-                lang = getattr(stream, "language", "")
-                if lang and lang not in ("und", "") and lang not in audio_langs:
-                    audio_langs.append(lang)
-            elif stype == "subtitle":
-                lang = getattr(stream, "language", "")
-                if lang and lang not in ("und", "") and lang not in sub_langs:
-                    sub_langs.append(lang)
-
-        parts = []
-        if video_res:
-            parts.append("video: " + ", ".join(video_res))
-        if audio_langs:
-            parts.append("audio: " + ", ".join(audio_langs))
-        if sub_langs:
-            parts.append("subtitle: " + ", ".join(sub_langs))
-        return " | ".join(parts)
 
     def _resolve_track_info(self) -> tuple[str, str, str, str]:
         """Emit a TRACKS_JSON logger.info and trigger Supabase download tracking."""
@@ -305,23 +242,35 @@ class BaseDownloader:
         return title, media_type, site, name
 
     def _log_tracks_json(self, streams: list, keys: list, manifest_url: str) -> None:
-        if not DEBUG_TRACK_JSON:
+        if context_tracker.capture_keys is not None:
+            context_tracker.capture_keys.extend(self._format_keys(keys))
             return
 
-        title, media_type, site, name = self._resolve_track_info()
-        formatted_keys = self._format_keys(keys)
-        payload = {
-            "name": name,
-            "manifest": manifest_url,
-            "desc": self._build_tracks_desc(streams),
-            "other_tracks": self._build_other_tracks(),
-            "cmd": self._build_download_cmd(name, manifest_url, formatted_keys),
-        }
-        _append_tracks_json(payload, service=site, media_type=media_type, title=title)
+        if context_tracker.export_file is None:
+            return
+
+        from VibraVid.core.downloader.util._export import is_synthetic, track_links, write_export
+        from VibraVid.remote.capture import media_from_downloader
+
+        try:
+            media, _ = media_from_downloader(self, key=self._format_keys(keys) or None)
+        except ValueError as exc:
+            console.print(f"[red]Cannot export this download: {exc}")
+            return
+
+        media.site = self._resolve_track_info()[2] or None
+        if is_synthetic(media):
+            media.tracks = track_links(streams) or None
+        write_export(media, context_tracker.export_file)
 
     def _no_media_downloaded(self, status: dict) -> bool:
         """Return True when the download produced absolutely nothing."""
         logger.info(f"Download status: {status}")
+
+        # The chunks pipe / streaming mux consumes the video and writes the final file itself: with no other track on disk that is all there is.
+        if getattr(getattr(self, "media_downloader", None), "streaming_mux_result", None):
+            return False
+        
         return (
             status.get("video") is None
             and not status.get("audios")
@@ -335,7 +284,15 @@ class BaseDownloader:
         Returns a terminal :class:`DownloadResult` to hand straight back, or
         ``None`` to signal "keep going". Also creates the output directory.
         """
-        if self.file_already_exists:
+        capture = context_tracker.capture
+        if capture is not None:
+            from VibraVid.remote.capture import record_downloader
+
+            record_downloader(self, capture)
+            return DownloadResult(self.output_path, False, None)
+
+        # Key capture re-runs a download that may already exist on the server's disk: never short-circuit it.
+        if self.file_already_exists and context_tracker.capture_keys is None and context_tracker.export_file is None:
             console.print("[yellow]File already exists.")
             return DownloadResult(self.output_path, False, None)
 
@@ -345,15 +302,13 @@ class BaseDownloader:
             enqueue_down_from_context(manifest_url, self.output_path)
             return DownloadResult(self.output_path, False, None)
 
-        if not context_tracker.video_quality and is_cached():
-            console.print("[dim]Skipping — already in cache.")
-            return DownloadResult(self.output_path, False, None)
-
-        if not context_tracker.video_quality and try_fetch(self.output_path):
-            return DownloadResult(self.output_path, False, None)
-
-        os_manager.create_path(self.output_dir)
+        self._create_work_dirs()
         return None
+
+    def _create_work_dirs(self) -> None:
+        """Create the temp folder and the output folder: the temp folder used to create the second as a side effect, which stops being true when it lives elsewhere (DOWNLOAD.temp_root)."""
+        os_manager.create_path(self.output_dir)
+        os_manager.create_path(os.path.dirname(self.output_path) or ".")
 
     def _fail(self, error: str) -> "DownloadResult":
         """Record a failed terminal state on the tracker and return it."""
@@ -361,18 +316,125 @@ class BaseDownloader:
             download_tracker.complete_download(self.download_id, success=False, error=error)
         return DownloadResult(None, True, error)
 
+    def _update_status(self, text: str) -> None:
+        """Show *text* as the GUI status of this download."""
+        if self.download_id:
+            download_tracker.update_status(self.download_id, text)
+
+    def _new_media_downloader(self, url: str, headers: dict, manifest_content: str | None, manifest_protocol: str, **extra) -> MediaDownloader:
+        """MediaDownloader for this download: only url/headers/content/protocol change between HLS, DASH and ISM, the rest is download-wide."""
+        return MediaDownloader(
+            url=url,
+            output_dir=self.output_dir,
+            filename=self.filename_base,
+            headers=headers,
+            manifest_refresh_fn=self.manifest_refresh_fn,
+            cookies=self.cookies,
+            download_id=self.download_id,
+            site_name=self.site_name,
+            max_segments=self.max_segments,
+            max_time=self.max_time,
+            manifest_content=manifest_content,
+            manifest_protocol=manifest_protocol,
+            stop_when=getattr(self, "stop_when", None),
+            live_tail_seconds=getattr(self, "live_tail_seconds", None),
+            **extra,
+        )
+
+    def _attach_key_fallback(
+        self,
+        drm_psshs: dict[str, list[dict]],
+        media_downloader: MediaDownloader | None = None,
+        *,
+        cross_drm_fallback: bool = False,
+        license_url: str | None = None,
+        license_headers: dict | None = None,
+    ) -> None:
+        """Give *media_downloader* (default: this download's) a KeyFallback over the same DRM context its keys were fetched with, so a key proven wrong mid-download is retried against the other vaults, then the CDM."""
+        md = media_downloader or getattr(self, "media_downloader", None)
+        if md is None:
+            return
+        
+        md.key_fallback = build_key_fallback(
+            self.drm_manager,
+            drm_psshs,
+            preference=self.drm_preference,
+            license_url=license_url or self.license_url,
+            license_headers=license_headers or self.license_headers,
+            license_data=self.license_data,
+            license_certificate=self.license_certificate,
+            license_request_fn=getattr(self, "license_request_fn", None),
+            cross_drm_fallback=cross_drm_fallback,
+        )
+
+    def _no_match_result(self) -> "DownloadResult | None":
+        """Terminal result when -sv/-sa/-ss with --skip-no-match matched no track, else ``None``."""
+        if getattr(self.media_downloader, "no_match_skip", False):
+            console.print("[yellow]Skipping — no track matched the requested video/audio/subtitle filter (-sv/-sa/-ss).")
+            return DownloadResult(self.output_path, False, None)
+        return None
+
+    def _skip_download_result(self) -> "DownloadResult":
+        """Result of the ``DOWNLOAD.skip_download`` switch (and of ``--export``): optional pause, then the (never downloaded) output path."""
+        if DELAY_SS > 0 and context_tracker.capture_keys is None:
+            what = "Exported" if context_tracker.export_file is not None else "Skipping download as per configuration"
+            console.print(f"\n[yellow]{what} and sleeping {DELAY_SS} seconds...")
+            time.sleep(DELAY_SS)
+        
+        return DownloadResult(self.output_path, False, None)
+
+    def _create_media_players(self) -> None:
+        """Best-effort creation of the player playlists next to the output."""
+        try:
+            self.media_players = MediaPlayers(self.output_dir)
+            self.media_players.create()
+        except Exception:
+            pass
+
+    def _gui_aborted(self) -> bool:
+        """True when the GUI stop button was pressed for this download."""
+        return bool(context_tracker.is_gui and self.download_id and download_tracker.is_stopped(self.download_id))
+
+    def _gui_failed_segments(self) -> int:
+        """Number of segments that failed to download (GUI only, else 0)."""
+        if not context_tracker.is_gui:
+            return 0
+        
+        md = getattr(self, "media_downloader", None)
+        try:
+            return int(getattr(md, "had_failed_segments", 0) or 0)
+        except Exception:
+            return 0
+
     def _check_download_status(self, status: dict) -> "DownloadResult | None":
         """Guard the raw download ``status``: return a terminal DownloadResult for
         a cancelled/empty run, or ``None`` when there is media to mux."""
+        if self._gui_aborted():
+            return self._fail("Stopped by user")
+        
         if status.get("error") == "cancelled":
             return self._fail("cancelled")
+        
         if self._no_media_downloaded(status):
             logger.error("No media downloaded")
             return self._fail("No media downloaded")
+        
+        if self._gui_failed_segments():
+            n = self._gui_failed_segments()
+            logger.error(f"{n} segment(s) failed to download")
+            return self._fail(f"{n} segment(s) failed to download")
         return None
 
     def _merge_and_finalize(self, status: dict) -> "DownloadResult":
         """Mux the downloaded tracks, move to the final path and return the result."""
+        if self._gui_aborted():
+            return self._fail("Stopped by user")
+        
+        if self._gui_failed_segments():
+            n = self._gui_failed_segments()
+            logger.error(f"{n} segment(s) failed to download")
+            return self._fail(f"{n} segment(s) failed to download")
+        
         if self.download_id:
             download_tracker.update_status(self.download_id, "Muxing ...")
 
@@ -380,6 +442,7 @@ class BaseDownloader:
         if not final_file:
             if self.download_id and download_tracker.is_stopped(self.download_id):
                 return self._fail("cancelled")
+            
             merge_error = self.error or "Merge failed"
             logger.error(merge_error)
             return self._fail(merge_error)
@@ -393,16 +456,23 @@ class BaseDownloader:
 
     def _maybe_enable_streaming_mux(self) -> None:
         """Called by HLS/DASH/ISM downloaders, after streams are selected but before start_download()"""
-        lazy = load_search_functions().get(f"{self.site_name}_search")
-        service_module = lazy.get_module() if lazy else None
-        if not getattr(service_module, "_live_mux", False) and not context_tracker.force_livemux:
-            logger.info(f"streaming_mux: not enabled (service {self.site_name!r} does not opt in via _live_mux = True)")
+        media_downloader = getattr(self, "media_downloader", None)
+        encrypted = any_selected_encrypted(getattr(media_downloader, "streams", None))
+
+        allowed, why = live_mux_allowed(self.site_name, encrypted_tracks=encrypted)
+        if not allowed and encrypted and self.supports_chunks_pipe and not live_decrypt_allowed(self.site_name):
+            # Only the live-decrypt veto is waived (the chunks pipe needs no live decrypt):
+            # --no-livemux and process.live_mux still apply.
+            allowed, why = live_mux_allowed(self.site_name)
+            if not allowed and not live_mux_opted_out(self.site_name):
+                # Nobody switched the mux off: the chunks pipe is the cheapest way to finish an encrypted DASH, so it is the default.
+                # It still falls back to the file mode on its own when its conditions do not hold (see chunks_pipe.py).
+                allowed, why = True, ""
+        
+        if not allowed:
+            logger.info(f"streaming_mux: not enabled ({why})")
             return
 
-        if context_tracker.no_livemux:
-            logger.info("streaming_mux: not enabled (--no-livemux)")
-            return
-        
         if MUX_ENGINE.lower() != "ffmpeg":
             logger.info(f"streaming_mux: not enabled (PROCESS.engine={MUX_ENGINE!r} != ffmpeg)")
             return
@@ -411,15 +481,19 @@ class BaseDownloader:
             logger.info(f"streaming_mux: not enabled (output_path={self.output_path!r} is not .mkv)")
             return
 
-        media_downloader = getattr(self, "media_downloader", None)
         if media_downloader is None:
             logger.info("streaming_mux: not enabled (media_downloader not created yet)")
             return
 
-        # Check media_downloader.other_tracks (the hybrid-only list, already filtered of
-        # subtitle/extra-audio sidecar entries by the DASH/HLS/ISM downloader by this point)
-        if getattr(media_downloader, "other_tracks", None):
-            logger.info("streaming_mux: not enabled (other_tracks/hybrid output present)")
+        # Check media_downloader.other_tracks: only hybrid VIDEO tracks (e.g. Dolby Vision
+        # companion) veto the streaming-mux fast path because they require a separate hybrid
+        # merge pass. Subtitle / extra-audio other_tracks do NOT veto streaming-mux.
+        _hybrid_video = any(
+            (t.get("type") or "").strip().lower().startswith("video")
+            for t in (getattr(media_downloader, "other_tracks", None) or [])
+        )
+        if _hybrid_video:
+            logger.info("streaming_mux: not enabled (hybrid video tracks present)")
             return
 
         media_downloader.enable_streaming_mux(self.output_path, chapters=self.chapters)
@@ -444,7 +518,7 @@ class BaseDownloader:
             try:
                 if os.path.exists(self.output_path):
                     os.remove(self.output_path)
-                os.rename(final_file, self.output_path)
+                shutil.move(final_file, self.output_path)  # a plain rename fails across filesystems (temp_root on another disk)
             except Exception as e:
                 console.print(f"[yellow]Warning: Could not move file: {e}")
                 self.output_path = final_file
@@ -568,6 +642,11 @@ class BaseDownloader:
             elif base_kind == "subtitle":
                 subtitle_tracks.append(track)
 
+        # The files come in the alphabetical order of their names: the tracks go out in the order of the select_audio / select_subtitle the download ran with.
+        custom_filters = getattr(getattr(self, "media_downloader", None), "custom_filters", None)
+        audio_tracks = order_tracks(audio_tracks, "audio", effective_select_filter("audio", custom_filters))
+        subtitle_tracks = order_tracks(subtitle_tracks, "subtitle", effective_select_filter("subtitle", custom_filters))
+
         if video_track is None:
             media_downloader = getattr(self, "media_downloader", None)
             video_was_selected = any(
@@ -609,6 +688,22 @@ class BaseDownloader:
         if not video_probe and video_path and os.path.exists(video_path):
             video_probe = probe_media_file(video_path)
 
+        embedded_language = getattr(self, "embedded_audio_language", None)
+        if embedded_language:
+            if "audio_tracks" not in (video_probe or {}):
+                video_probe = get_media_metadata(video_path)
+            if len((video_probe or {}).get("audio_tracks") or []) != 1:
+                self.error = "The source does not contain exactly one identifiable embedded audio track"
+                return None
+            audio_tracks.insert(0, {"path": video_path, "language": embedded_language, "name": embedded_language})
+        required_languages = getattr(self, "required_audio_languages", None) or []
+        if required_languages:
+            from VibraVid.core.utils.audio_selection import matches_audio_language
+            actual = [track.get("language") or track.get("name") for track in audio_tracks]
+            if not actual or any(not matches_audio_language(actual, language) for language in required_languages):
+                self.error = "A requested audio track failed to download; the incomplete audio selection was not saved"
+                return None
+
         if other_track_results or (video_probe or {}).get("dolby_vision"):
             hybrid_file = build_hybrid_output(
                 video_track=video_track if isinstance(video_track, dict) else {"path": video_path},
@@ -621,10 +716,11 @@ class BaseDownloader:
                 subtitle_tracks=subtitle_tracks,
                 output_path=self.output_path,
                 filename_base=self.filename_base,
+                chapters=getattr(self, "chapters", None),
             )
             if hybrid_file:
                 self.last_merge_result = {"hybrid": True, "output": hybrid_file}
-                return self._embed_poster(self._inject_chapters(hybrid_file))
+                return self._embed_poster(hybrid_file)
 
         audio_tracks_to_merge: list = []
         if audio_tracks:
@@ -635,6 +731,7 @@ class BaseDownloader:
 
         # CC-embedded subtitles are extracted straight from the raw video stream
         subtitle_tracks = self._prepare_subtitle_tracks_for_merge(subtitle_tracks, video_path)
+        subtitle_tracks = order_tracks(subtitle_tracks, "subtitle", effective_select_filter("subtitle", custom_filters))  # the closed captions just extracted join the list here
         subtitle_tracks_to_merge: list = []
         if subtitle_tracks:
             if MERGE_SUBTITLES:
@@ -651,6 +748,11 @@ class BaseDownloader:
             force_ts_fix=getattr(getattr(self, "media_downloader", None), "_needs_join_ts_fix", False),
         )
         self.last_merge_result = result_json
+        if (result_json or {}).get("video_missing"):
+            self.error = "The muxed file lost the video track (the video file was not readable); temporary files were kept"
+        elif (result_json or {}).get("video_truncated"):
+            self.error = "The video track is much shorter than the audio (its merge was cut short); no file was muxed and the temporary files were kept"
+
         if not self._merge_output_ok(merged_file):
             return None
         # Chapters are already baked into merged_file by join_media() above — no separate _inject_chapters() pass needed.
@@ -709,6 +811,19 @@ class BaseDownloader:
                         "extension": os.path.splitext(audio_path)[1],
                     }
                 )
+
+    def _cleanup_temp_dir(self, verified_ok: bool) -> None:
+        """Delete the temporary download folder, but only once the final file is verified: after a failed or partial run the segments and per-track files are all that is left of a (possibly 25 GB) download."""
+        if not CLEANUP_TMP:
+            return
+        if not verified_ok:
+            logger.warning(f"Output not verified: keeping the temporary files in {self.output_dir}")
+            console.print(f"[yellow]Temporary files kept in [cyan]{self.output_dir}[yellow] (the output was not verified).")
+            return
+        
+        # Sweep first: the folder trashed below is already being deleted by its own detached process
+        os_manager.sweep_trash(os.path.dirname(os.path.abspath(self.output_dir)))
+        os_manager.fast_rmtree(self.output_dir)
 
     def _move_copied_subtitles(self) -> None:
         """Move staged subtitle files to final location."""
@@ -823,24 +938,15 @@ class BaseDownloader:
         if final_file and os.path.exists(final_file):
             self._move_to_final_location(final_file)
 
-        cached_height: int | None = None
-
         # The working file was downloaded/muxed under a clean name (media tokens stripped).
         template = getattr(self, "_final_name_template", self.output_path)
         if any(p in template for p in self._MEDIA_PLACEHOLDERS):
             try:
-                metadata = get_media_metadata(self.output_path)
+                # The bit rate costs a full read of the file: only worth it when the name uses it
+                metadata = get_media_metadata(self.output_path, with_bitrate="%(video_bitrate)" in template)
                 logger.info(f"Metadata for dynamic rename: {metadata}")
-                cached_height = metadata.get("height", 0)
 
-                replacements = {
-                    "quality": metadata.get("quality", ""),
-                    "language": metadata.get("language", ""),
-                    "video_codec": metadata.get("video_codec", ""),
-                    "audio_codec": metadata.get("audio_codec", ""),
-                    "audio_flags": metadata.get("audio_flags", ""),
-                    "sub_flags": metadata.get("sub_flags", ""),
-                }
+                replacements = media_token_values(metadata)
 
                 # Resolve placeholders on the template's name root
                 new_root = os.path.splitext(template)[0]
@@ -874,39 +980,29 @@ class BaseDownloader:
             except Exception as e:
                 console.print(f"[yellow]Warning: Dynamic rename failed: {e}")
 
-        self._move_copied_subtitles()
-        self._move_copied_audios()
-        verified_ok = self._verify_output()
-        if verified_ok:
-            Sidecars.write_for(self.output_path, getattr(self, "_sidecar_target", None))
+        # Unverified until proven otherwise: an exception before the check keeps the temp files, one after it (retag, sidecars, tracking) must not skip the cleanup
+        verified_ok = False
+        try:
+            self._move_copied_subtitles()
+            self._move_copied_audios()
+            verified_ok = self._verify_output()
+            if verified_ok:
+                retag_file(self.output_path)
+                Sidecars.write_for(self.output_path, getattr(self, "_sidecar_target", None))
 
-        if self.output_path and os.path.exists(self.output_path):
-            title, media_type, site, _ = self._resolve_track_info()
-            from VibraVid.utils.vault.vault_1 import claudio_vault
-            claudio_vault.track_download_async(title=title, media_type=media_type, service=site)
+            if self.output_path and os.path.exists(self.output_path):
+                title, media_type, site, _ = self._resolve_track_info()
+                from VibraVid.utils.vault.default import default_vault
+                default_vault.track_download_async(title=title, media_type=media_type, service=site)
 
-        # Never publish a file that failed decryption, is missing segments, or is below 1080p.
-        if verified_ok:
-            base_name = os.path.basename(self.output_path or "")
-            missing = getattr(getattr(self, "media_downloader", None), "missing_segments_count", 0)
-            if missing:
-                logger.warning(f"Skipping vault upload for {base_name}: {missing} segment(s) missing")
-            else:
-                height = cached_height if cached_height is not None else get_media_metadata(self.output_path).get("height", 0)
-                if height < 1080:
-                    logger.warning(f"Skipping vault upload for {base_name}: resolution below 1080p ({height}p)")
-                else:
-                    upload_after(self.output_path)
-
-        if self.download_id:
-            download_tracker.complete_download(
-                self.download_id,
-                success=verified_ok,
-                path=os.path.abspath(self.output_path),
-                error=None if verified_ok else LAST_DOWNLOADER_ERROR,
-            )
-
-        if CLEANUP_TMP:
-            os_manager.fast_rmtree(self.output_dir)
+            if self.download_id:
+                download_tracker.complete_download(
+                    self.download_id,
+                    success=verified_ok,
+                    path=os.path.abspath(self.output_path),
+                    error=None if verified_ok else LAST_DOWNLOADER_ERROR,
+                )
+        finally:
+            self._cleanup_temp_dir(verified_ok)
 
         execute_hooks("post_run")

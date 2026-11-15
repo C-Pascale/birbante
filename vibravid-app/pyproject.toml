@@ -1,13 +1,14 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-requirements-txt"]
 build-backend = "hatchling.build"
 
 [project]
 name = "VibraVid"
-version = "1.4.5"
+version = "1.5.0"
 description = "Media downloader and streaming utility with ARR integration, GUI support, and DRM handling"
 authors = [{ name = "AstraeLabs" }]
 requires-python = ">=3.10,<3.15"
+dynamic = ["dependencies", "optional-dependencies"]
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }
 keywords = [
@@ -30,8 +31,22 @@ Homepage = "https://github.com/AstraeLabs/VibraVid"
 Repository = "https://github.com/AstraeLabs/VibraVid"
 Issues = "https://github.com/AstraeLabs/VibraVid/issues"
 
+[tool.hatch.metadata.hooks.requirements_txt]
+files = ["requirements.txt"]
+
+[tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]
+gui = ["GUI/requirements.txt"]
+
 [project.scripts]
-vibravid = "VibraVid.cli.run:main"
+vibravid = "VibraVid.cli.bootstrap:main"
+
+[tool.hatch.build.targets.wheel.force-include]
+"Conf/config.toml" = "VibraVid/config_defaults/config.toml"
+"Conf/login.toml" = "VibraVid/config_defaults/login.toml"
+
+[tool.hatch.build.targets.sdist.force-include]
+"Conf/config.toml" = "Conf/config.toml"
+"Conf/login.toml" = "Conf/login.toml"
 
 [tool.ruff]
 force-exclude = true

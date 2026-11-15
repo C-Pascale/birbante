@@ -16,8 +16,12 @@ _TV_MATCH_SITES = {
     "appletv",
     "primevideo",
     "disney",
+    "netflix",
+    "nowtvit",
     "hbomax",
     "paramountplus",
+    "discoveryplus",
+    "aurora",
 }
 TRUSTED_TITLE_SIMILARITY = 0.92
 

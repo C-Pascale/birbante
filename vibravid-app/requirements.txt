@@ -1,8 +1,6 @@
 bs4
 requests
-httpx
 rich
-json5
 ttconv
 unidecode
 curl_cffi
@@ -14,4 +12,11 @@ pyplayready
 pycryptodomex
 mutagen
 textual
-Pillow
+textual-image
+Pillow>=12.1
+tomlkit
+tomli; python_version < "3.11"
+pyyaml
+jsonpickle
+pycountry
+ytmusicapi

@@ -4,6 +4,8 @@ import base64
 import json
 import logging
 import re
+import sys
+import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -11,15 +13,17 @@ import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup
 from rich.console import Console
 
-from VibraVid.services._base.login_status import ACCOUNT, ANONYMOUS, print_login
-from VibraVid.utils import config_manager
+from VibraVid.services._base.login_status import Login
+from VibraVid.utils import config_manager, disk_cache
 from VibraVid.utils.http_client import create_client, get_headers, get_userAgent
+from VibraVid.utils.scope import current_scope
 
 from .regions import get_region, region_conf
 
 logger = logging.getLogger(__name__)
 console = Console()
 _api_by_region = {}
+_api_lock = threading.Lock()
 
 
 def _decode_jwt_payload(token: str) -> dict:
@@ -51,7 +55,15 @@ class MediasetAPI:
         self.adminBeToken = None
         self.account_id = None
         self.is_anonymous = True
-        login_token = config_manager.login.get(conf["login_key"], "adminBeToken", default=None)
+        cached = disk_cache.load_fresh("mediasetinfinity", conf["login_key"], buffer_seconds=300)
+        login_token = cached["adminBeToken"] if cached else None
+        if login_token:
+            Login.refresh_cached(disk_cache.cache_path("mediasetinfinity", conf["login_key"]))
+        if not login_token:
+            login_token = config_manager.login.get(conf["login_key"], "adminBeToken", default=None)
+
+        if not (login_token and _is_token_valid(login_token)):
+            login_token = self.refresh_betoken() or self.login_with_tv_code() or login_token
 
         if login_token:
             if _is_token_valid(login_token):
@@ -79,13 +91,16 @@ class MediasetAPI:
             self.adminBeToken = self.generate_betoken()
             self.account_id = _decode_jwt_payload(self.adminBeToken).get("oid")
 
-        print_login(
-            ANONYMOUS if self.is_anonymous else ACCOUNT,
+        Login.show(
+            Login.ANONYMOUS if self.is_anonymous else Login.ACCOUNT,
             user="" if self.is_anonymous else self._account_name(),
         )
 
         self.sha256Hash = None
         self._hash_attempted = False
+        self.listingHash = None
+        self._listing_hash_attempted = False
+        self._listing_hash_lock = threading.Lock()
 
     def _account_name(self) -> str:
         """
@@ -137,6 +152,95 @@ class MediasetAPI:
             self.sid = data.get("sid", self.client_id)
             return data["beToken"]
 
+    def _store_betoken(self, token: str) -> None:
+        """Cache a beToken on disk until it expires."""
+        expiry = _decode_jwt_payload(token).get("exp", 0)
+        disk_cache.save("mediasetinfinity", self.conf["login_key"], {"adminBeToken": token, "expiry": expiry})
+        Login.refresh_ok(expiry)
+
+    def _exchange_persona(self, ca_token: str, persona_id: str):
+        """Exchange caToken + persona id for a 24h beToken and cache it on disk. None if the exchange fails."""
+        try:
+            with create_client(headers=self.headers) as client:
+                response = client.post(self.conf["persona_login_url"], params={"sid": self.client_id}, json={"id": persona_id, "caToken": ca_token})
+            data = response.json()
+            new_token = (data.get("response") or data).get("beToken")
+        except Exception as e:
+            logger.debug(f"beToken refresh failed: {e}")
+            Login.refresh_failed(e.__class__.__name__)
+            return None
+
+        if not new_token:
+            Login.refresh_failed("caToken invalid/expired?")
+            return None
+
+        self._store_betoken(new_token)
+        logger.debug("beToken obtained from caToken")
+        return new_token
+
+    def login_with_tv_code(self):
+        """Login via the TV code flow, which requires a console to show the PIN. Returns a beToken or None."""
+        if not self.is_tv_login_enabled():
+            return None
+        
+        login_key = self.conf["login_key"]
+        base = self.conf["tv_login_url"]
+        if not sys.stdin.isatty():
+            logger.warning("tv_login needs a console to show the code: continuing without the account")
+            return None
+
+        Login.refresh_try()
+        try:
+            with create_client(headers=self.headers) as client:
+                action = client.post(f"{base}/create", json={
+                    "action_name": "LOGIN",
+                    "action_url": f"{self.conf['tv_login_page']}?pin={{action_pin}}",
+                    "action_data": {"client_id": self.client_id, "appName": self.app_name},
+                    "action_info": {"msg": "Accedi", "stepCurrent": "1", "stepTotal": "1", "appName": self.app_name},
+                }).json()["response"]
+                valid_until = time.strftime("%H:%M", time.localtime(action["action_ttl"]))
+                console.print(f"[cyan][+][/cyan] [white]Enter the code[/white] [bold green]{action['action_pin']}[/bold green] [white]on[/white] [cyan]{self.conf['tv_login_page']}[/cyan] [white](valid until {valid_until})[/white]")
+
+                while time.time() < action["action_ttl"]:
+                    progress = client.post(f"{base}/pair", json={"action_id": action["action_id"]}).json().get("response") or {}
+                    if progress.get("action_complete"):
+                        break
+                    time.sleep(3)
+                else:
+                    raise TimeoutError("code expired")
+        except Exception as e:
+            logger.debug(f"tv code login failed: {e}")
+            Login.refresh_failed(str(e)[:120] or e.__class__.__name__)
+            return None
+
+        login = (progress.get("action_result") or {}).get("login") or {}
+        account = login.get("account") or {}
+        personas = account.get("personas") or []
+        default = ((account.get("accountSettings") or {}).get("default") or "").rsplit("/", 1)[-1]  # same persona under another host
+        persona = next((p for p in personas if p["id"].rsplit("/", 1)[-1] == default), personas[0] if personas else None)
+        if not (login.get("caToken") and persona):
+            Login.refresh_failed("the site returned no session")
+            return None
+
+        disk_cache.save("mediasetinfinity", f"{login_key}_session", {"caToken": login["caToken"], "persona": {"id": persona["id"]}})
+        return self._exchange_persona(login["caToken"], persona["id"])
+
+    def is_tv_login_enabled(self) -> bool:
+        return bool(self.conf.get("tv_login_url") and config_manager.login.get(self.conf["login_key"], "tv_login", data_type=bool, default=False))
+
+    def refresh_betoken(self):
+        login_key = self.conf["login_key"]
+        section = config_manager.login.get_section(login_key)
+        tv_session = disk_cache.load("mediasetinfinity", f"{login_key}_session") if self.is_tv_login_enabled() else None
+        acd = tv_session or section.get("rtilogin_acd") or {}
+        ca_token = acd.get("caToken")
+        persona_id = (acd.get("persona") or {}).get("id")
+        if not (ca_token and persona_id and self.conf.get("persona_login_url")):
+            return None
+
+        Login.refresh_try()
+        return self._exchange_persona(ca_token, persona_id)
+
     def fetch_html(self, head_only: bool = False):
         headers = dict(self.headers)
         if head_only:
@@ -144,15 +248,32 @@ class MediasetAPI:
         with create_client(headers=headers) as client:
             return client.get(self.conf["home_url"]).text
 
+    _HASH_PAIR_RE = re.compile(r"([a-f0-9]{64}):\$(\w+)")
+    _HASH_KEY_RE = re.compile(r"(?<![0-9a-f])([a-f0-9]{64}):")
+
     def find_relevant_script(self, html):
+        """Return inline scripts that carry the GraphQL persisted-query map."""
         soup = BeautifulSoup(html, "html.parser")
-        return [s.get_text() for s in soup.find_all("script") if "imageEngines" in s.get_text()]
+        scripts = [s.get_text() for s in soup.find_all("script")]
+
+        with_map = [s for s in scripts if "hashMap" in s]
+        if with_map:
+            return with_map
+
+        with_pairs = [s for s in scripts if self._HASH_PAIR_RE.search(s.replace('\\"', ""))]
+        if with_pairs:
+            return with_pairs
+
+        return [s for s in scripts if "imageEngines" in s]
 
     def extract_pairs_from_scripts(self, scripts):
-        relevant_part = scripts[0].replace('\\"', "").split("...Option")[1].split("imageEngines")[0]
         pairs = {}
-        for match in re.finditer(r"([a-f0-9]{64}):\$(\w+)", relevant_part):
-            pairs[match.group(1)] = f"${match.group(2)}"
+        for script in scripts:
+            text = script.replace('\\"', "")
+            for match in self._HASH_PAIR_RE.finditer(text):
+                pairs.setdefault(match.group(1), f"${match.group(2)}")
+            for match in self._HASH_KEY_RE.finditer(text):
+                pairs.setdefault(match.group(1), "")
         return pairs
 
     def _is_valid_search_hash(self, sha256_hash: str) -> bool:
@@ -172,16 +293,41 @@ class MediasetAPI:
             logger.debug(f"_is_valid_search_hash: probe failed for {sha256_hash[:12]}...: {e}")
             return False
 
-    def getHash2c(self):
+    def _is_valid_listing_hash(self, sha256_hash: str) -> bool:
+        """The persisted query answers under its operation name: only the listing one answers with getListingPage."""
+        params = {
+            "extensions": f'{{"persistedQuery":{{"version":1,"sha256Hash":"{sha256_hash}"}}}}',
+            "variables": '{"first":1,"id":"-","pageType":"listing","context":"{}"}',
+        }
+        try:
+            with create_client(headers=self.generate_request_headers()) as client:
+                response = client.get(self.conf["graphql_url"], params=params)
+            return response.status_code == 200 and "getListingPage" in (response.json().get("data") or {})
+        except Exception as e:
+            logger.debug(f"_is_valid_listing_hash: probe failed for {sha256_hash[:12]}...: {e}")
+            return False
+
+    def getListingHash(self):
+        """Persisted-query hash of the listing page (GetListingPage), the query behind the /browse/ carousels."""
+        with self._listing_hash_lock:
+            if self.listingHash is None and not self._listing_hash_attempted:
+                self._listing_hash_attempted = True
+                try:
+                    self.listingHash = next((k for k in self._hash_candidates() if self._is_valid_listing_hash(k)), None)
+                except Exception as e:
+                    logger.debug(f"getListingHash unavailable for region {get_region()}: {e}")
+            return self.listingHash
+
+    def _hash_candidates(self) -> list[str]:
+        """Persisted-query hashes the site ships in its home page, in page order."""
         with create_client(headers=self.headers) as client:
             html = client.get(self.conf["home_url"]).text
 
-        scripts = self.find_relevant_script(html)[0:1]
-        if not scripts:
-            return None
+        scripts = self.find_relevant_script(html)
+        return list(self.extract_pairs_from_scripts(scripts)) if scripts else []
 
-        pairs = self.extract_pairs_from_scripts(scripts)
-        keys = list(pairs.keys())
+    def getHash2c(self):
+        keys = self._hash_candidates()
         if not keys:
             return None
 
@@ -210,15 +356,20 @@ class MediasetAPI:
 
 
 def get_client():
-    """Get or create the region-specific MediasetAPI singleton."""
-    region = get_region()
+    """Get or create the MediasetAPI singleton."""
+    region = (get_region(), current_scope())
     api = _api_by_region.get(region)
-    if api is None or not _is_token_valid(api.getBearerToken()):
-        if api is not None:
-            console.print("[yellow]adminBeToken expired, re-authenticating...")
-        api = MediasetAPI(region_conf())
-        _api_by_region[region] = api
-    return api
+    if api is not None and _is_token_valid(api.getBearerToken()):
+        return api
+
+    with _api_lock:
+        api = _api_by_region.get(region)
+        if api is None or not _is_token_valid(api.getBearerToken()):
+            if api is not None:
+                console.print("[yellow]adminBeToken expired, re-authenticating...")
+            api = MediasetAPI(region_conf())
+            _api_by_region[region] = api
+        return api
 
 
 def get_playback_url(CONTENT_ID):

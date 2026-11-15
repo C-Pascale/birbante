@@ -161,6 +161,7 @@ class DownloadTracker(metaclass=SingletonMeta):
                 "segments": "0/0",
                 "quality": "",
                 "language": "",
+                "selected_tracks": [],
                 "start_time": time.time(),
                 "last_update": time.time(),
                 "tasks": {},  # For multi-stream downloads (video, audio, etc)
@@ -272,6 +273,16 @@ class DownloadTracker(metaclass=SingletonMeta):
                 if language:
                     dl["language"] = language
 
+    def update_selected_tracks(self, download_id: str, streams) -> None:
+        """Publish only selected track metadata for active jobs and persisted history."""
+        from VibraVid.core.ui.manual_tracks import selected_track_metadata
+
+        tracks = selected_track_metadata(streams)
+        with self._lock:
+            dl = self.downloads.get(download_id)
+            if dl is not None:
+                dl["selected_tracks"] = tracks
+
     def update_status(self, download_id: str, status: str):
         with self._lock:
             if download_id in self.downloads:
@@ -296,6 +307,17 @@ class DownloadTracker(metaclass=SingletonMeta):
                     proc.cancel()
             except Exception:
                 pass
+
+    def register_process(self, download_id: str, process: Any) -> None:
+        """Register a child process so a stop request can terminate it."""
+        with self._lock:
+            if download_id in self.active_processes:
+                self.active_processes[download_id].append(process)
+                should_stop = download_id in self.cancelled_downloads
+            else:
+                should_stop = False
+        if should_stop:
+            process.terminate()
 
     def is_stopped(self, download_id: str) -> bool:
         with self._lock:
@@ -459,6 +481,38 @@ class ContextTracker:
         self.local.download_id = value
 
     @property
+    def manual_tracks(self) -> bool:
+        return bool(getattr(self.local, "manual_tracks", False))
+
+    @manual_tracks.setter
+    def manual_tracks(self, value):
+        self.local.manual_tracks = bool(value)
+
+    @property
+    def defer_manual_tracks(self) -> bool:
+        return bool(getattr(self.local, "defer_manual_tracks", False))
+
+    @defer_manual_tracks.setter
+    def defer_manual_tracks(self, value):
+        self.local.defer_manual_tracks = bool(value)
+
+    @property
+    def manual_track_on_wait(self):
+        return getattr(self.local, "manual_track_on_wait", None)
+
+    @manual_track_on_wait.setter
+    def manual_track_on_wait(self, value):
+        self.local.manual_track_on_wait = value
+
+    @property
+    def manual_track_on_confirm(self):
+        return getattr(self.local, "manual_track_on_confirm", None)
+
+    @manual_track_on_confirm.setter
+    def manual_track_on_confirm(self, value):
+        self.local.manual_track_on_confirm = value
+
+    @property
     def video_quality(self):
         return getattr(self.local, "video_quality", None)
 
@@ -589,6 +643,14 @@ class ContextTracker:
         self.local.cli_episode_selection = value
 
     @property
+    def audio_filter(self):
+        return getattr(self.local, "audio_filter", None)
+
+    @audio_filter.setter
+    def audio_filter(self, value):
+        self.local.audio_filter = value
+
+    @property
     def output_path(self):
         return getattr(self.local, "output_path", None)
 
@@ -621,6 +683,14 @@ class ContextTracker:
         self.local.bypass_vault_cache = value
 
     @property
+    def cdm_override(self):
+        return getattr(self.local, "cdm_override", None)
+
+    @cdm_override.setter
+    def cdm_override(self, value):
+        self.local.cdm_override = value
+
+    @property
     def http_version(self):
         return getattr(self.local, "http_version", None)
 
@@ -651,6 +721,14 @@ class ContextTracker:
     @force_livemux.setter
     def force_livemux(self, value):
         self.local.force_livemux = value
+
+    @property
+    def no_live_decrypt(self) -> bool:
+        return bool(getattr(self.local, "no_live_decrypt", False))
+
+    @no_live_decrypt.setter
+    def no_live_decrypt(self, value):
+        self.local.no_live_decrypt = value
 
     @property
     def no_concurrent(self) -> bool:
@@ -693,6 +771,40 @@ class ContextTracker:
         self.local.resolve_only = value
 
     @property
+    def export_file(self):
+        return getattr(self.local, "export_file", None)
+
+    @export_file.setter
+    def export_file(self, value):
+        self.local.export_file = value
+
+    @property
+    def export_minimal(self):
+        return getattr(self.local, "export_minimal", False)
+
+    @export_minimal.setter
+    def export_minimal(self, value):
+        self.local.export_minimal = value
+
+    @property
+    def capture(self):
+        """Per-thread list collecting ``ResolvedMedia`` instead of downloading (remote server ``resolve``), else ``None``."""
+        return getattr(self.local, "capture", None)
+
+    @capture.setter
+    def capture(self, value):
+        self.local.capture = value
+
+    @property
+    def capture_keys(self):
+        """Per-thread list collecting ``kid:key`` strings; the downloader stops right after the key fetch (remote ``server_cdm``)."""
+        return getattr(self.local, "capture_keys", None)
+
+    @capture_keys.setter
+    def capture_keys(self, value):
+        self.local.capture_keys = value
+
+    @property
     def site_options(self):
         return getattr(self.local, "site_options", None) or {}
 
@@ -731,6 +843,30 @@ class ContextTracker:
     @series_tmdb_id.setter
     def series_tmdb_id(self, value):
         self.local.series_tmdb_id = value
+
+    @property
+    def metadata_title(self):
+        return getattr(self.local, "metadata_title", None)
+
+    @metadata_title.setter
+    def metadata_title(self, value):
+        self.local.metadata_title = value
+
+    @property
+    def metadata_provider(self):
+        return getattr(self.local, "metadata_provider", None)
+
+    @metadata_provider.setter
+    def metadata_provider(self, value):
+        self.local.metadata_provider = value
+
+    @property
+    def metadata_id(self):
+        return getattr(self.local, "metadata_id", None)
+
+    @metadata_id.setter
+    def metadata_id(self, value):
+        self.local.metadata_id = value
 
     @property
     def sidecar_provider(self):

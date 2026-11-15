@@ -55,7 +55,8 @@ def inject_asset():
 #  - nel caso (2), se il dominio e' stato cambiato a mano da meno di 10 minuti, non parte
 # -------------------------------------------------------
 CONF_DIR = os.path.dirname(DOMAINS_FILE)
-CONFIG_FILE = os.path.join(CONF_DIR, "config.json")                              # config di VibraVid
+CONFIG_FILE = os.path.join(CONF_DIR, "config.toml")                              # config di VibraVid (dalla 1.5.0 e' TOML)
+LEGACY_CONFIG_FILE = os.path.join(CONF_DIR, "config.json")                       # config delle versioni 1.4.x e precedenti
 DOMAIN_STATE_FILE = os.environ.get("VV_DOMAIN_STATE") or os.path.join(CONF_DIR, "ui_domain_state.json")
 MANUAL_COOLDOWN = 10 * 60                                                        # secondi
 
@@ -96,8 +97,51 @@ def _write_json(path, data):
 
 def _pin_domains():
     """VibraVid, a ogni avvio e poi ogni 30 minuti, riscarica domains.json dal suo tracker online e
-    cancella le modifiche fatte qui. Con DEFAULT.fetch_domain_online = false usa invece il file locale."""
-    cfg = _read_json(CONFIG_FILE, None)
+    cancella le modifiche fatte qui. Con DEFAULT.fetch_domain_online = false usa invece il file locale.
+    Dalla 1.5.0 la config e' config.toml (si modifica solo quella riga, commenti e resto restano com'erano);
+    se c'e' ancora solo il vecchio config.json si usa quello."""
+    if os.path.exists(CONFIG_FILE):
+        return _pin_domains_toml()
+    return _pin_domains_json()
+
+
+def _pin_domains_toml():
+    try:
+        import tomlkit
+    except ImportError:
+        print("[DOMINIO] manca tomlkit: impossibile disattivare l'aggiornamento online dei domini")
+        return False
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            doc = tomlkit.parse(f.read())
+        section = doc.get("DEFAULT")
+        if section is None:
+            section = tomlkit.table()
+            doc["DEFAULT"] = section
+        if section.get("fetch_domain_online") is False:
+            return True
+        section["fetch_domain_online"] = False
+        text = tomlkit.dumps(doc)
+        tmp = f"{CONFIG_FILE}.tmp{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            os.replace(tmp, CONFIG_FILE)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            with open(CONFIG_FILE, "w", encoding="utf-8", newline="\n") as f:   # es. file montato da solo: non si puo' sostituire
+                f.write(text)
+        return True
+    except Exception as e:
+        print(f"[DOMINIO] impossibile disattivare l'aggiornamento online: {e}")
+        return False
+
+
+def _pin_domains_json():
+    cfg = _read_json(LEGACY_CONFIG_FILE, None)
     if not isinstance(cfg, dict):
         return False
     section = cfg.get("DEFAULT")
@@ -107,7 +151,7 @@ def _pin_domains():
         return True
     section["fetch_domain_online"] = False
     try:
-        _write_json(CONFIG_FILE, cfg)
+        _write_json(LEGACY_CONFIG_FILE, cfg)
         return True
     except OSError as e:
         print(f"[DOMINIO] impossibile disattivare l'aggiornamento online: {e}")

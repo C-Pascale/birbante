@@ -4,14 +4,17 @@ import logging
 import uuid
 from typing import Any
 
-from VibraVid.services._base.login_status import ACCOUNT, ANONYMOUS, print_login
+from VibraVid.services._base.login_status import Login
 from VibraVid.utils import config_manager
 from VibraVid.utils.http_client import create_client
 
 logger = logging.getLogger(__name__)
 
 _discovery_client = None
-cookie_st = config_manager.login.get("discoveryplus", "st")
+
+
+def _stored_session_cookie() -> str | None:
+    return config_manager.login.get("discoveryplus", "st", default=None)
 
 
 class DiscoveryPlus:
@@ -74,7 +77,7 @@ class DiscoveryPlus:
         # Final headers for all subsequent requests
         self.headers = self.base_headers.copy()
         self.headers["Authorization"] = f"Bearer {self.access_token}"
-        print_login(ACCOUNT if self.cookies.get("st") else ANONYMOUS)
+        Login.show(Login.ACCOUNT if self.cookies.get("st") else Login.ANONYMOUS)
 
     def _playback_info_request(self, edit_id: str, cdms: list[dict]) -> dict:
         """One playbackInfo call, requesting only the given DRM system(s)."""
@@ -165,6 +168,7 @@ def get_client():
     """Get or create DiscoveryPlus client instance."""
     global _discovery_client
     if _discovery_client is None:
+        cookie_st = _stored_session_cookie()
         cookies = {"st": cookie_st} if cookie_st else None
         _discovery_client = DiscoveryPlus(cookies)
     return _discovery_client

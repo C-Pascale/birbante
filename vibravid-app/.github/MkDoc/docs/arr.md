@@ -35,30 +35,40 @@ Media library
 
 ## Configuration reference
 
-```json
-{
-  "ARR": {
-    "enabled": false,
-    "enable_polling": false,
-    "enable_seerr_webhook": false,
-    "enable_sonarr_webhook": false,
-    "enable_radarr_webhook": false,
-    "polling_interval": 300,
-    "full_resync_interval": 21600,
-    "max_concurrent_downloads": 1,
-    "webhook_priority_enabled": true,
-    "native_webhook_priority_window_seconds": 120,
-    "seerr_fallback_delay_seconds": 20,
-    "download_italian_anime_default": true,
-    "provider_fallback": ["streamingcommunity", "animeunity"],
-    "path_mapping": {},
-    "sonarr": { "url": "", "api_key": "" },
-    "radarr": { "url": "", "api_key": "" },
-    "seerr": { "webhook_secret": "" },
-    "sonarr_webhook": { "webhook_secret": "" },
-    "radarr_webhook": { "webhook_secret": "" }
-  }
-}
+```toml
+[ARR]
+enabled = false
+enable_polling = false
+enable_seerr_webhook = false
+enable_sonarr_webhook = false
+enable_radarr_webhook = false
+polling_interval = 300
+full_resync_interval = 21600
+max_concurrent_downloads = 1
+webhook_priority_enabled = true
+native_webhook_priority_window_seconds = 120
+seerr_fallback_delay_seconds = 20
+download_italian_anime_default = true
+provider_fallback = ["streamingcommunity", "animeunity"]
+
+[ARR.path_mapping]
+
+[ARR.sonarr]
+url = ""
+api_key = ""
+
+[ARR.radarr]
+url = ""
+api_key = ""
+
+[ARR.seerr]
+webhook_secret = ""
+
+[ARR.sonarr_webhook]
+webhook_secret = ""
+
+[ARR.radarr_webhook]
+webhook_secret = ""
 ```
 
 | Key | Default | Description |
@@ -71,6 +81,7 @@ Media library
 | `polling_interval` | `300` | Seconds between incremental polling cycles |
 | `full_resync_interval` | `21600` | Seconds between full reconciliation syncs |
 | `max_concurrent_downloads` | `1` | Maximum parallel ARR-triggered downloads |
+| `max_retry_attempts` | `5` | Polling stops retrying an item (not found on any provider, season missing...)  |
 | `webhook_priority_enabled` | `true` | Native Sonarr/Radarr webhooks take priority over Seerr to avoid duplicates |
 | `native_webhook_priority_window_seconds` | `120` | Dedup window for near-simultaneous webhook events |
 | `seerr_fallback_delay_seconds` | `20` | Delay before processing a Seerr event when a native webhook may follow |
@@ -87,7 +98,7 @@ Media library
 
 !!! tip
     All ARR settings can also be edited directly from the VibraVid web GUI under
-    **Settings -> Configuration editor**, without touching `config.json` manually.
+    **Settings -> Configuration editor**, without touching `config.toml` manually.
 
 These keys can also be set via environment variables (useful in Docker):
 
@@ -109,12 +120,13 @@ ENABLE_SEERR_WEBHOOK=true             # enable_seerr_webhook
 ENABLE_SONARR_WEBHOOK=true            # enable_sonarr_webhook
 ENABLE_RADARR_WEBHOOK=true            # enable_radarr_webhook
 ARR_MAX_CONCURRENT_DOWNLOADS=1        # max_concurrent_downloads
+ARR_MAX_RETRY_ATTEMPTS=5              # max_retry_attempts
 ARR_WEBHOOK_PRIORITY_ENABLED=true     # webhook_priority_enabled
 ARR_NATIVE_WEBHOOK_PRIORITY_WINDOW_SECONDS=120  # native_webhook_priority_window_seconds
 ARR_SEERR_FALLBACK_DELAY_SECONDS=20   # seerr_fallback_delay_seconds
 ```
 
-Each of these mirrors the identically-named `ARR.*` key in `config.json` (comment shows the
+Each of these mirrors the identically-named `ARR.*` key in `config.toml` (comment shows the
 matching key) — set either the env var or the config key, not both.
 
 !!! tip
@@ -151,10 +163,10 @@ Each endpoint can be protected with its own webhook secret. Configure the same s
 | Triggers | On Series Add, On Episode File Delete |
 | Secret | any value mirrored in `sonarr_webhook.webhook_secret` |
 
-Then enable in `config.json`:
-```json
-"enable_sonarr_webhook": true,
-"enable_radarr_webhook": true
+Then enable in `config.toml`:
+```toml
+enable_sonarr_webhook = true
+enable_radarr_webhook = true
 ```
 
 !!! note
@@ -169,6 +181,15 @@ ARR can process media in two ways:
 2. **Webhooks** — VibraVid reacts immediately when Seerr, Sonarr or Radarr sends an event.
 
 Both modes can be enabled together. Native Sonarr/Radarr webhooks can be prioritized over Seerr events to reduce duplicate processing.
+
+## Monitored items
+
+Only items that are **Monitored** in Sonarr/Radarr are downloaded. This always applies, on every path (polling, Seerr, Sonarr and Radarr webhooks), and there is nothing to configure.
+
+- An unmonitored movie, series or episode is skipped. The queue shows the reason (`Radarr movie is unmonitored` / `Sonarr episode is unmonitored`).
+- The state is re-checked live right before each download, so un-monitoring something after it was queued is enough to cancel it.
+- Queued items that are not started yet are skipped automatically when they become unmonitored. A download already in progress is allowed to finish.
+- If Sonarr/Radarr cannot be reached for the check, the item is treated as monitored and is not blocked.
 
 ## Provider selection
 
@@ -193,19 +214,14 @@ Configure `provider_fallback` with an ordered list of providers. VibraVid tries 
 
 Recommended full configuration (covers general content, anime, and niche services):
 
-```json
-"provider_fallback": [
+```toml
+provider_fallback = [
     "streamingcommunity",
     "animeunity",
     "discoveryplus",
-    "discovery",
-    "dmax",
-    "nove",
-    "realtime",
+    "aurora",
     "mediasetinfinity",
     "raiplay",
-    "homegardentv",
-    "foodnetwork",
     "animeworld",
     "crunchyroll",
     "primevideo",
@@ -219,8 +235,8 @@ If `provider_fallback` is empty or omitted, VibraVid tries `streamingcommunity` 
 
 When `true`, if the selected provider returns both an original-language version and an `(ITA)` dubbed version of the same title, VibraVid automatically picks the Italian dub. This applies regardless of which method selected the provider.
 
-```json
-"download_italian_anime_default": true
+```toml
+download_italian_anime_default = true
 ```
 
 ## Path mapping — essential for split environments
@@ -245,15 +261,24 @@ volumes:
 
 Without `path_mapping`, VibraVid reports `/media/Media/Film/my-movie` to Radarr. Radarr looks for that path inside its container — it does not exist there — and the import fails. With the mapping configured, VibraVid automatically translates the path before every API call:
 
-```json
-"path_mapping": {
-    "/media/Media/Film":   "/media/Film",
-    "/media/Media/Anime":  "/media/Anime",
-    "/media/Media/Series": "/media/Series"
-}
+```toml
+[ARR.path_mapping]
+"/media/Media/Film"   = "/media/Film"
+"/media/Media/Anime"  = "/media/Anime"
+"/media/Media/Series" = "/media/Series"
 ```
 
 Each key is a prefix as seen by VibraVid; the value is the equivalent prefix inside the Radarr/Sonarr container. Entries are checked in order and the first matching prefix is replaced. Leave `path_mapping` as `{}` when both services share the same filesystem view.
+
+## Season mapping (Sonarr → provider)
+
+Sonarr and the provider sometimes number the same series differently (e.g. Sonarr `S17`, provider `S14`). VibraVid fixes this automatically, with no configuration, when a `TMDB_API_KEY` is set:
+
+- **Missing TMDB id**: if Sonarr has none, VibraVid finds it on TMDB by matching the season's air dates with Sonarr's.
+- **Conflicting ids**: if Sonarr's TMDB id and the one behind its TVDB id differ, the one that airs the same episodes on the same days is used. If neither or both do, the download is refused.
+- **Season not on the provider**: the TMDB episode titles are matched with the provider's seasons to find the right season and episode (Sonarr `S17E02` → provider `S14E02`).
+
+The file is downloaded with the provider's numbering, renamed to Sonarr's (`S17E02`) and imported into the right episode. If the provider has no such season and the match is not clear, the episode is skipped (`season_not_available`) instead of downloading a different season. Anime providers are excluded: they have one entry per season.
 
 ## Sonarr workflow
 
@@ -292,6 +317,12 @@ so the final file on disk always follows **your** naming configuration in Sonarr
     Enable "Rename Episodes" / "Rename Movies" in Sonarr/Radarr if you want clean, consistent
     filenames. VibraVid logs a one-time warning per ARR sync when it detects this setting is
     off.
+
+    To enable it, open Sonarr/Radarr -> **Settings -> Media Management**, turn on **Rename
+    Episodes** (Sonarr) or **Rename Movies** (Radarr) in the naming section, then **Save**.
+    Renaming only works if Sonarr/Radarr can write to the media folder: run VibraVid with the
+    same `PUID`/`PGID` as Sonarr/Radarr, otherwise the rename fails with `Permission denied`
+    and the raw filename stays.
 
 ## Recommended setup
 

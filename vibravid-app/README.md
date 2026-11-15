@@ -3,7 +3,7 @@
 # VibraVid
 
 [![Windows](https://img.shields.io/badge/🪟_Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white&labelColor=2d3748)](https://github.com/AstraeLabs/VibraVid/releases/latest/download/VibraVid_win_2025_x64.exe)
-[![macOS](https://img.shields.io/badge/🍎_macOS-000000?style=for-the-badge&logo=apple&logoColor=white&labelColor=2d3748)](https://github.com/AstraeLabs/VibraVid/releases/latest/download/VibraVid_mac_15_x64)
+[![macOS](https://img.shields.io/badge/🍎_macOS-000000?style=for-the-badge&logo=apple&logoColor=white&labelColor=2d3748)](https://github.com/AstraeLabs/VibraVid/releases/latest/download/VibraVid_mac_15_arm64)
 [![Linux](https://img.shields.io/badge/🐧_Linux_latest-FCC624?style=for-the-badge&logo=linux&logoColor=black&labelColor=2d3748)](https://github.com/AstraeLabs/VibraVid/releases/latest/download/VibraVid_linux_24_04_x64)
 
 <video src="https://github.com/user-attachments/assets/f6bdd5f6-5d98-42ae-b35b-8b5220000573" controls muted width="720"></video>
@@ -34,7 +34,7 @@ covered in the
 
 | Topic | |
 |---|---|
-| ⚙️ [Configuration](https://astraelabs.github.io/VibraVid/configuration/) | `config.json` reference — DEFAULT, OUTPUT, DOWNLOAD (stream selection filters), CODEC, PROCESS, REQUESTS, DRM |
+| ⚙️ [Configuration](https://astraelabs.github.io/VibraVid/configuration/) | `config.toml` reference — DEFAULT, OUTPUT, DOWNLOAD (stream selection filters), CODEC, PROCESS, REQUESTS, DRM |
 | 💻 [CLI Usage](https://astraelabs.github.io/VibraVid/cli/) | Search, series selection, year filter, track overrides, proxy, direct URL download, download queue |
 | 🌐 [Web GUI](https://astraelabs.github.io/VibraVid/gui/) | Django-based browser interface |
 | ⌨️ [TUI](https://astraelabs.github.io/VibraVid/tui/) | Terminal user interface (Textual) |
@@ -43,7 +43,6 @@ covered in the
 | 🪝 [Hook System](https://astraelabs.github.io/VibraVid/hooks/) | Run custom scripts on download lifecycle events |
 | 🐳 [Docker](https://astraelabs.github.io/VibraVid/docker/) | Compose, custom ports/paths, private network deployment |
 | 🖥️ [NAS Deployment](https://astraelabs.github.io/VibraVid/nas/) | Synology, TrueNAS, Unraid |
-| 🌍 [Supported Sites](https://astraelabs.github.io/VibraVid/supported-sites/) | Full list of supported streaming services |
 | 🔑 [Login Guide](https://astraelabs.github.io/VibraVid/login/) | Authentication for supported services |
 
 
@@ -54,6 +53,7 @@ covered in the
 - **[N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE)** — Universal downloader for HLS/DASH/ISM (by nilaoda)
 - **[pywidevine](https://github.com/devine-dl/pywidevine)** — Widevine L3 decryption library (by devine-dl)
 - **[pyplayready](https://git.gay/ready-dl/pyplayready)** — PlayReady decryption library (by ready-dl)
+- **[VibraVid for Android](https://github.com/Lumus122/VibraVid-For-Android)** — Android version of VibraVid (by Lumus122)
 
 ## Disclaimer
 

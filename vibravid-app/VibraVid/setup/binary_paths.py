@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import platform
+import re
 import subprocess
 import threading
 
@@ -17,8 +18,48 @@ logger = logging.getLogger(__name__)
 
 VERSIONS_FILENAME = ".versions.json"
 LFS_TOOLS = {"ffmpeg"}
+MIN_BINARY_SIZE = {"ffmpeg": 64 * 1024}
 
 DOWNLOAD_CHUNK_SIZE = 256 * 1024
+_IDENTITY_PATTERNS = {
+    "flux": re.compile(r"^flux \d+\.\d+\.\d+\s*$"),
+    "velora": re.compile(r'"name"\s*:\s*"Velora"'),
+}
+_identity_cache: dict[tuple, bool] = {}
+
+
+def is_broken_binary(tool: str, path: str | None) -> bool:
+    """True if *path* exists but is too small to be a working binary of *tool* (see MIN_BINARY_SIZE)."""
+    minimum = MIN_BINARY_SIZE.get(tool, 0)
+    try:
+        return bool(path) and minimum > 0 and os.path.isfile(path) and os.path.getsize(path) < minimum
+    except OSError:
+        return False
+
+
+def is_genuine_binary(tool: str, path: str | None) -> bool:
+    """False if *path* is a different program that merely shares *tool*'s name (e.g. Flux CD's `flux`). Tools without a fingerprint always pass."""
+    pattern = _IDENTITY_PATTERNS.get(tool)
+    if pattern is None or not path:
+        return True
+
+    try:
+        st = os.stat(path)
+        key = (path, st.st_size, st.st_mtime_ns)  # a re-downloaded file at the same path is re-checked
+    except OSError:
+        return False
+
+    if key in _identity_cache:
+        return _identity_cache[key]
+
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5)
+        genuine = bool(pattern.search((out.stdout or out.stderr).strip()))
+    except (OSError, subprocess.SubprocessError):
+        genuine = False
+
+    _identity_cache[key] = genuine
+    return genuine
 
 
 def _format_size(n: float) -> str:
@@ -167,16 +208,57 @@ class BinaryPaths:
         return "glibc"
 
     def get_binary_directory(self) -> str:
-        """Return the platform-specific directory where binaries are stored."""
+        """Return the platform-specific directory where binaries are stored.
+
+        Layout (Windows example):
+            C:\\binary\\VibraVid
+                tools\\          <-- eseguibili (ffmpeg, yt-dlp, deno, velora, flux, ...)
+                wvd\\            <-- chiavi Widevine (.wvd)
+                prd\\            <-- chiavi PlayReady (.prd)
+        """
         if self.binary_dir_override:
             return self.binary_dir_override
 
         if self.system == "windows":
-            return os.path.join(os.path.splitdrive(self.home_dir)[0] + os.path.sep, "binary")
+            return os.path.join(os.path.splitdrive(self.home_dir)[0] + os.path.sep, "binary", "VibraVid")
         elif self.system == "darwin":
-            return os.path.join(self.home_dir, "Applications", "binary")
+            return os.path.join(self.home_dir, "Applications", "binary", "VibraVid")
         else:  # linux
-            return os.path.join(self.home_dir, ".local", "bin", "binary")
+            return os.path.join(self.home_dir, ".local", "bin", "binary", "VibraVid")
+
+    @staticmethod
+    def _configured_dir(key: str) -> str | None:
+        """Folder set in ``[DEFAULT] <key>`` of config.toml ("" = default). ``~`` and ``$VAR`` are expanded, a relative path starts from the program folder."""
+        try:
+            from VibraVid.utils import config_manager
+
+            value = str(config_manager.config.get("DEFAULT", key, default="") or "").strip()
+            if not value:
+                return None
+
+            value = os.path.expanduser(os.path.expandvars(value))
+            if not os.path.isabs(value):
+                value = os.path.join(config_manager.base_path, value)
+            return os.path.normpath(value)
+        except Exception as e:
+            logger.debug(f"Could not read '{key}' from config: {e}")
+            return None
+
+    def get_tools_directory(self) -> str:
+        """Directory degli eseguibili di supporto (ffmpeg, yt-dlp, deno, velora, flux, ...): ``<binary_dir>/tools``."""
+        return os.path.join(self.get_binary_directory(), "tools")
+
+    def get_cdm_directory(self) -> str:
+        """Directory radice per i file CDM (device.wvd / device.prd), ora direttamente sotto VibraVid."""
+        return self.get_binary_directory()
+
+    def get_wvd_directory(self) -> str:
+        """Directory per i file Widevine (.wvd); ``[DEFAULT] wvd_dir`` overrides ``<binary_dir>/wvd``."""
+        return self._configured_dir("wvd_dir") or os.path.join(self.get_binary_directory(), "wvd")
+
+    def get_prd_directory(self) -> str:
+        """Directory per i file PlayReady (.prd); ``[DEFAULT] prd_dir`` overrides ``<binary_dir>/prd``."""
+        return self._configured_dir("prd_dir") or os.path.join(self.get_binary_directory(), "prd")
 
     def ensure_binary_directory(self, mode: int = 0o755) -> str:
         """Create the binary directory if it does not already exist."""
@@ -210,17 +292,38 @@ class BinaryPaths:
                 return {}
 
     def get_binary_path(self, tool: str, binary_name: str) -> str | None:
-        """Return the local path of *binary_name* if it has already been resolved (cache hit) or if the file exists on disk."""
+        """Return the local path of *binary_name* if it has already been resolved (cache hit) or if the file exists on disk.
+
+        Lookup order:
+        1. in-memory cache (``_resolved``)
+        2. ``<tools dir>/<binary_name>``
+        """
         if binary_name in self._resolved:
             return self._resolved[binary_name]
 
-        local_path = os.path.join(self.get_binary_directory(), binary_name)
-        if os.path.isfile(local_path):
+        local_path = os.path.join(self.get_tools_directory(), binary_name)
+        if self._is_usable_file(tool, local_path):
             logger.debug(f"Found local binary {binary_name} at {local_path}")
             self._resolved[binary_name] = local_path
             return local_path
 
         return None
+
+    @staticmethod
+    def _is_usable_file(tool: str, path: str) -> bool:
+        """A regular file that is not obviously broken or not the right program: such a file is skipped (and replaced on the next download)."""
+        if not os.path.isfile(path):
+            return False
+        
+        if is_broken_binary(tool, path):
+            logger.warning(f"Ignoring {path}: only {os.path.getsize(path)} bytes, not a working {tool} binary (Git LFS pointer or interrupted download)")
+            return False
+        
+        if not is_genuine_binary(tool, path):
+            logger.warning(f"Ignoring {path}: reports no valid {tool} version (wrong program or corrupted download), it will be downloaded again")
+            return False
+        
+        return True
 
     def invalidate_binary(self, binary_name: str) -> None:
         """Drop the cached resolution for *binary_name* so the next lookup re-resolves it."""
@@ -242,11 +345,7 @@ class BinaryPaths:
             return None
 
     def _versions_file(self) -> str:
-        return os.path.join(self.get_binary_directory(), VERSIONS_FILENAME)
-
-    def _legacy_tool_version_file(self, tool: str) -> str:
-        """Pre-consolidation per-tool version file (one ".<tool>.version" file each)."""
-        return os.path.join(self.get_binary_directory(), f".{tool}.version")
+        return os.path.join(self.get_tools_directory(), VERSIONS_FILENAME)
 
     def _read_versions(self) -> dict:
         try:
@@ -267,26 +366,7 @@ class BinaryPaths:
     def get_local_tool_version(self, tool: str) -> str | None:
         """Return the version we last recorded as installed for *tool*, or None if never recorded."""
         with self._version_lock:
-            versions = self._read_versions()
-            if tool in versions:
-                return versions[tool] or None
-
-            # One-time migration from the legacy per-tool ".<tool>.version" file, if present.
-            legacy_path = self._legacy_tool_version_file(tool)
-            try:
-                with open(legacy_path, encoding="utf-8") as f:
-                    legacy_version = f.read().strip() or None
-            except OSError:
-                return None
-
-            if legacy_version:
-                versions[tool] = legacy_version
-                try:
-                    self._write_versions(versions)
-                    os.remove(legacy_path)
-                except OSError as e:
-                    logger.warning(f"Failed to migrate legacy version file for {tool}: {e}")
-            return legacy_version
+            return self._read_versions().get(tool) or None
 
     def set_local_tool_version(self, tool: str, version: str) -> None:
         """Record the version currently installed for *tool*."""
@@ -356,7 +436,7 @@ class BinaryPaths:
         if binary_name in self._resolved:
             return self._resolved[binary_name]
 
-        local_path = os.path.join(self.get_binary_directory(), binary_name)
+        local_path = os.path.join(self.get_tools_directory(), binary_name)
 
         with self._download_lock:
             # Double-checked locking: another thread may have completed the download while we were waiting to acquire the lock.
@@ -364,7 +444,7 @@ class BinaryPaths:
                 return self._resolved[binary_name]
 
             # The file may also be present on disk even if not in the cache (e.g. left over from a previous application session).
-            if os.path.isfile(local_path) and os.path.getsize(local_path) > 0:
+            if self._is_usable_file(tool, local_path) and os.path.getsize(local_path) > 0:
                 logger.info(f"Binary {binary_name} already on disk, skipping download")
                 self._resolved[binary_name] = local_path
                 return local_path
@@ -393,7 +473,7 @@ class BinaryPaths:
 
                 # Fallback: the file may have been installed manually or by a previous session
                 # even though the remote manifest is unavailable (e.g. HTTP 404 / network error).
-                if os.path.isfile(local_path) and os.path.getsize(local_path) > 0:
+                if self._is_usable_file(tool, local_path) and os.path.getsize(local_path) > 0:
                     logger.info(f"Manifest unavailable but binary {binary_name} found on disk, using it")
                     self._resolved[binary_name] = local_path
                     return local_path

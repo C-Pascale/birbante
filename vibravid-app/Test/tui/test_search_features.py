@@ -2,12 +2,12 @@ from unittest.mock import patch
 import pytest
 
 from VibraVid.tui.screens.search import (
+    LibraryIndex,
     SearchScreen,
-    _get_library_status,
     _sort_results,
     deduplicate_search_results,
 )
-from VibraVid.utils.system_open import copy_to_clipboard
+from VibraVid.utils.system.system_open import copy_to_clipboard
 
 
 class MockItem:
@@ -55,20 +55,52 @@ def test_sort_results_modes():
     assert [r[1].name for r in sorted_title] == ["Avatar", "Batman", "Cyberpunk"]
 
 
+def test_relevance_sort_ranks_by_the_query_not_by_which_site_answered_first():
+    """A global search merges sites in arrival order: the best title must still come first."""
+    women = MockItem("Women of Science", 2024)
+    poi = MockItem("Person of Interest", 2011)
+    persona = MockItem("Persona", 2019)
+    raw = [  # raiplay answered first
+        ("raiplay", women, [("raiplay", women)]),
+        ("streamingcommunity", persona, [("streamingcommunity", persona)]),
+        ("streamingcommunity", poi, [("streamingcommunity", poi), ("chili", poi)]),
+    ]
+
+    ranked = _sort_results(raw, "relevance", "persone of interest")
+
+    assert [r[1].name for r in ranked] == ["Person of Interest", "Women of Science", "Persona"]
+    assert [r[1].name for r in _sort_results(raw, "relevance", "")] == ["Women of Science", "Persona", "Person of Interest"]
+
+
+def test_relevance_ties_prefer_the_title_on_more_providers():
+    one, two = MockItem("Dune", 2021), MockItem("Dune", 1984)
+    raw = [("a", one, [("a", one)]), ("a", two, [("a", two), ("b", two)])]
+
+    assert [r[1].year for r in _sort_results(raw, "relevance", "dune")] == [1984, 2021]
+
+
+def _library_status(item, active=(), history=(), queue_items=()):
+    with patch("VibraVid.core.ui.tracker.download_tracker.get_active_downloads", return_value=list(active)),          patch("VibraVid.core.ui.tracker.download_tracker.get_history", return_value=list(history)),          patch("VibraVid.tui.screens.search._all_queue_paths", return_value=["queue.json"]),          patch("VibraVid.tui.screens.search._load_queue", return_value={"items": list(queue_items)}):
+        return LibraryIndex().status(item)
+
+
 def test_library_status_detection():
     item = MockItem("Inception", 2010, is_movie=True)
 
-    with patch("VibraVid.core.ui.tracker.download_tracker.get_active_downloads", return_value=[]), \
-         patch("VibraVid.core.ui.tracker.download_tracker.get_history", return_value=[{"title": "Inception", "status": "completed"}]), \
-         patch("VibraVid.tui.screens.search._load_queue", return_value={"items": []}):
-        status = _get_library_status(item, "streamingcommunity")
-        assert status == "in_library"
+    assert _library_status(item, history=[{"title": "Inception", "status": "completed"}]) == "in_library"
+    assert _library_status(item, active=[{"title": "Inception", "status": "downloading"}]) == "in_queue"
+    assert _library_status(item) is None
 
-    with patch("VibraVid.core.ui.tracker.download_tracker.get_active_downloads", return_value=[{"title": "Inception", "status": "downloading"}]), \
-         patch("VibraVid.core.ui.tracker.download_tracker.get_history", return_value=[]), \
-         patch("VibraVid.tui.screens.search._load_queue", return_value={"items": []}):
-        status = _get_library_status(item, "streamingcommunity")
-        assert status == "in_queue"
+
+def test_library_status_queue_matches_title_and_year():
+    item = MockItem("Inception", 2010, is_movie=True)
+    queued = {"status": "pending", "argv": ["--item-title", "Inception", "--item-year", "2010"]}
+    other_year = {"status": "pending", "argv": ["--item-title", "Inception", "--item-year", "1999"]}
+    finished = {"status": "done", "argv": ["--item-title", "Inception", "--item-year", "2010"]}
+
+    assert _library_status(item, queue_items=[queued]) == "in_queue"
+    assert _library_status(item, queue_items=[other_year]) is None
+    assert _library_status(item, queue_items=[finished]) is None
 
 
 def test_copy_to_clipboard():
@@ -114,6 +146,8 @@ async def test_search_screen_category_pills_initial_and_update():
         assert "(0)" in str(filter_film.label)
         assert "(0)" in str(filter_serie.label)
         assert "(0)" in str(filter_music.label)
+        for pill in (filter_film, filter_serie, filter_music):
+            assert str(pill.label).isascii(), "the category pills carry text only, no icons"
 
         # Update with mock results
         item_film = MockItem("Movie 1", 2022, is_movie=True)
@@ -128,6 +162,8 @@ async def test_search_screen_category_pills_initial_and_update():
         assert "(1)" in str(filter_film.label)
         assert "(1)" in str(filter_serie.label)
         assert "(1)" in str(filter_music.label)
+        for pill in (filter_film, filter_serie, filter_music):
+            assert str(pill.label).isascii()
 
 
 @pytest.mark.anyio

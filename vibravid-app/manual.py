@@ -2,7 +2,7 @@
 # ruff: noqa: E402
 #
 # manual.py per la UI personalizzata (vibravid-ui):
-# = manual.py upstream 1.4.5 + le due patch di progresso della 1.3.1.
+# = manual.py upstream 1.5.0 + le due patch di progresso (barra e nome episodio).
 # Le patch scrivono "pct|speed|size|segments|episodio" in STATUS_FILE + ".pct",
 # che app.py legge per la barra di avanzamento.
 # In piu': patch lazy per la lista episodi di AnimeUnity (vedi vv_patches.py).
@@ -94,13 +94,8 @@ _patch_bar_manager()
 _patch_media_downloader()
 _patch_animeunity_episodes()
 
-from VibraVid.cli.run import main
-from VibraVid.utils.exit_pause import pause_if_needed
+# Dalla 1.5.0 upstream avvia tutto con VibraVid.cli.bootstrap.main (gestisce gia' errori e Ctrl+C)
+from VibraVid.cli.bootstrap import main
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        traceback.print_exc()
-        pause_if_needed()
-        sys.exit(1)
+    main()

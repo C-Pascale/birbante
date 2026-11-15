@@ -1,10 +1,13 @@
 # 06.06.25
 
+import functools
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
 
+from VibraVid.core.ui.tracker import context_tracker
+from VibraVid.services._base.site_extra_args import persisted_site_options
 from VibraVid.services._base.site_loader import load_search_functions
 from VibraVid.utils import config_manager
 
@@ -22,6 +25,7 @@ class Entries:
     poster: str | None = None
     year: int | None = None
     provider_language: str | None = None
+    catalog_languages: list[str] | None = None
     tmdb_id: str | None = None
     raw_data: dict[str, Any] | None = None
     audio_format: str | None = None
@@ -34,6 +38,10 @@ class Entries:
     @property
     def is_song(self) -> bool:
         return str(self.type or "").lower() in ["song", "track", "music"]
+
+    @property
+    def is_series(self) -> bool:
+        return not self.is_movie and not self.is_song
 
     @property
     def is_album(self) -> bool:
@@ -67,10 +75,31 @@ class Season:
 
 
 _SCRAPER_CACHE_TTL = 900  # 15 minutes — allows the GUI to see new episodes without a container restart
+_OPTION_METHODS = ("search", "get_series_metadata", "start_download")
+
+
+def _with_login_args(method):
+    """Run *method* with the site's `args` from login.toml as site options, unless the caller already set options (a download task, a remote request)."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if context_tracker.site_options:
+            return method(self, *args, **kwargs)
+        with persisted_site_options(self.site_name):
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class BaseStreamingAPI(ABC):
     _scraper_cache: dict[str, tuple[Any, float]] = {}  # key → (scraper, timestamp)
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        for name in _OPTION_METHODS:
+            method = cls.__dict__.get(name)
+            if callable(method):
+                setattr(cls, name, _with_login_args(method))
 
     def __init__(self):
         self.site_name: str = ""
@@ -88,7 +117,12 @@ class BaseStreamingAPI(ABC):
 
     def _get_cache_key(self, media_item: Entries) -> str:
         """Generate a unique key for the scraper cache."""
-        return f"{self.site_name}_{media_item.url or media_item.path_id or media_item.id or media_item.slug}"
+        from VibraVid.utils.scope import current_scope
+
+        # A scraper carries the identity it was built with: on a remote server it must never be handed to another client.
+        scope = current_scope()
+        prefix = f"{scope}:" if scope else ""
+        return f"{prefix}{self.site_name}_{media_item.url or media_item.path_id or media_item.id or media_item.slug}"
 
     def _scraper_cache_enabled(self) -> bool:
         return not bool(config_manager.config.get_bool("DEFAULT", "disable_scraper_cache", default=False))
@@ -155,10 +189,19 @@ class BaseStreamingAPI(ABC):
         """Return only provider-confirmed resolutions for this exact video."""
         raise NotImplementedError("This provider does not expose video quality discovery yet")
 
+    def get_available_audio_languages(self, media_item: Entries, season=None, episode=None) -> list[dict]:
+        """Inspect actual audio tracks, without downloading video or returning media URLs."""
+        raise NotImplementedError("Audio languages will be checked when the manifest is loaded for download")
+
     @property
     def supports_quality_discovery(self) -> bool:
         """True when the provider overrides get_available_qualities (can honor a chosen quality)."""
         return type(self).get_available_qualities is not BaseStreamingAPI.get_available_qualities
+
+    @property
+    def supports_audio_selection(self) -> bool:
+        """True when the provider overrides get_available_audio_languages (can refuse a missing audio language)."""
+        return type(self).get_available_audio_languages is not BaseStreamingAPI.get_available_audio_languages
 
     @abstractmethod
     def start_download(self, media_item: Entries, season: str | None = None, episodes: str | None = None) -> bool:

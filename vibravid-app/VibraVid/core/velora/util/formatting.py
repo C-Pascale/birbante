@@ -1,17 +1,42 @@
 # 01.04.24
 
+import functools
+import time
+from collections import deque
 from pathlib import Path
 
 _NOMINAL_FULL_TRUST_AT = 0.10
+SPEED_WINDOW_SECONDS = 3.0
+
+
+class SpeedWindow:
+    def __init__(self, window: float = SPEED_WINDOW_SECONDS):
+        self._window = window
+        self._samples: deque[tuple[float, int]] = deque([(time.monotonic(), 0)])
+
+    def update(self, total_bytes: int) -> float:
+        """Record the running byte total and return the speed over the current window."""
+        now = time.monotonic()
+        self._samples.append((now, total_bytes))
+        while len(self._samples) > 1 and now - self._samples[0][0] > self._window:
+            self._samples.popleft()
+        window_start_at, window_start_bytes = self._samples[0]
+        return (total_bytes - window_start_bytes) / max(now - window_start_at, 0.001)
+
+
+@functools.lru_cache(maxsize=512)
+def _resolved_dir(directory: str) -> str:
+    return str(Path(directory).resolve(strict=False))
 
 
 def normalize_path_key(path_value: str) -> str:
-    """
-    Return a canonical, case-folded absolute path string suitable for use as a dict key when comparing paths across the Python/C# boundary.
-    """
+    """Return a canonical, case-folded absolute path string suitable for use as a dict key when comparing paths across the Python/Velora boundary."""
     if not path_value:
         return ""
-    return str(Path(path_value).resolve(strict=False)).casefold()
+    path = Path(path_value)
+    if not path.is_absolute() or path.name in ("", ".", ".."):
+        return str(path.resolve(strict=False)).casefold()
+    return str(Path(_resolved_dir(str(path.parent))) / path.name).casefold()
 
 
 def format_size(nb: int) -> str:
@@ -50,15 +75,7 @@ def resolve_display_total(
     known_total: int = 0,
     known_exact: bool = True,
 ) -> int:
-    """
-    Resolve the total to show as ``downloaded/total``.
-
-    ``known_exact`` False means *known_total* is only an estimate (bitrate x duration or a size probe;
-    HLS/DASH/ISM manifests carry no per-segment sizes): the declared bandwidth is a peak, so a VBR
-    stream is far smaller. That total is blended with the extrapolation of the bytes actually
-    downloaded. With no known total the extrapolation is used directly. Neither is ever pinned: the
-    total follows the real data and may be revised downward.
-    """
+    """Resolve the total to show as ``downloaded/total``."""
     try:
         known = int(known_total or 0)
     except (TypeError, ValueError):
@@ -134,6 +151,12 @@ def parse_max_time(value: None | int | float | str | tuple[float, float | None])
 
     end = parse_time_scalar(s)
     return (0.0, end) if end and end > 0 else (0.0, None)
+
+
+def limit_requested(value: None | int | float | tuple) -> bool:
+    """True when a parsed ``--max-time`` / ``--max-segments`` range (or a bare number) really cuts the download: the ``(0, None)`` of "no limit" is a non-empty tuple, so it is truthy, never test it directly."""
+    start, end = value if isinstance(value, tuple) else (0, value)
+    return bool(start) or bool(end)
 
 
 def parse_max_segments(value: None | int | str | tuple[int, int | None]) -> tuple[int, int | None]:
