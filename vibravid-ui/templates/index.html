@@ -77,6 +77,16 @@
           </div>
         </div>
 
+        <div class="search-options" id="audio-row" hidden>
+          <span class="field-label">Audio</span>
+          <div class="segmented" id="audio-search" role="group" aria-label="Lingua dell'audio da scaricare">
+            <button type="button" data-audio="" aria-pressed="true">Predefinito</button>
+            <button type="button" data-audio="it" aria-pressed="false">🇮🇹 Italiano</button>
+            <button type="button" data-audio="en" aria-pressed="false">🇬🇧 English</button>
+            <button type="button" data-audio="all" aria-pressed="false">Tutte</button>
+          </div>
+        </div>
+
         <div class="sources" id="sources" role="group" aria-label="Sorgente">
           <button type="button" class="source" data-site="streamingcommunity" aria-pressed="true" style="--h:265">
             <span class="dot">SC</span><span><strong>StreamingCommunity</strong><small>Serie, film · IT / EN</small></span>
@@ -137,6 +147,15 @@
 
         <div class="action-bar" id="action-bar" hidden>
           <div class="summary"><strong id="sel-count">Nessun episodio</strong><small id="sel-detail">Seleziona almeno un episodio</small></div>
+          <label class="audio-pick" id="audio-bar" hidden>
+            <span class="field-label">Audio</span>
+            <select id="audio-select" aria-label="Lingua dell'audio da scaricare">
+              <option value="">Predefinito</option>
+              <option value="it">Italiano</option>
+              <option value="en">English</option>
+              <option value="all">Tutte</option>
+            </select>
+          </label>
           <button class="btn btn-primary" id="btn-start-tv" type="button" disabled><i data-icon="download"></i>Scarica</button>
         </div>
       </section>

@@ -58,6 +58,7 @@
   var S = {
     site: SITE_NAMES[prefs.site] ? prefs.site : 'streamingcommunity',
     lang: prefs.lang === 'EN' ? 'EN' : 'IT',
+    audio: ['it', 'en', 'all'].indexOf(prefs.audio) >= 0 ? prefs.audio : '',   // lingua audio del download ('' = come da config)
     tab: 'tv',
     query: '',
     results: [],
@@ -72,7 +73,7 @@
     searchToken: 0
   };
 
-  function savePrefs() { store('vv-prefs', { site: S.site, lang: S.lang }); }
+  function savePrefs() { store('vv-prefs', { site: S.site, lang: S.lang, audio: S.audio }); }
 
   /* ───────────────────────── Viste ───────────────────────── */
   function show(name) {
@@ -145,6 +146,10 @@
     var sc = S.site === 'streamingcommunity';
     $('#lang-row').hidden = !sc;
     $('#lang-results').hidden = !sc;
+    $('#audio-row').hidden = !sc;          // la scelta dell'audio vale solo per StreamingCommunity
+    $('#audio-bar').hidden = !sc;
+    $('#audio-select').value = S.audio;
+    $$('[data-audio]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.audio === S.audio)); });
     $('#type-tabs').hidden = S.site === 'animeunity';
     $$('[data-lang]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.lang === S.lang)); });
   }
@@ -161,6 +166,13 @@
     applySiteUI();
     if (S.view === 'results' && S.results.length) renderResults();
   }
+  function setAudio(audio) {
+    S.audio = audio;
+    savePrefs();
+    applySiteUI();
+  }
+  // Parametro per /api/start: solo StreamingCommunity, e solo se hai scelto qualcosa
+  function audioParam() { return S.site === 'streamingcommunity' ? S.audio : ''; }
   function setTab(tab) {
     S.tab = tab;
     $$('#type-tabs [data-tab]').forEach(function (b) { b.setAttribute('aria-selected', String(b.dataset.tab === tab)); });
@@ -171,6 +183,10 @@
     var b = e.target.closest('.source');
     if (b) setSite(b.dataset.site);
   });
+  $$('[data-audio]').forEach(function (b) {
+    b.addEventListener('click', function () { setAudio(b.dataset.audio); });
+  });
+  $('#audio-select').addEventListener('change', function (e) { setAudio(e.target.value); });
   $$('[data-lang]').forEach(function (b) {
     b.addEventListener('click', function () { setLang(b.dataset.lang); });
   });
@@ -704,7 +720,7 @@
     var chain = Promise.resolve();
     plan.forEach(function (p) {
       chain = chain.then(function () {
-        return launch({ ricerca: S.title.raw, stagione: p.s, episodio: p.eps, site: S.site });
+        return launch({ ricerca: S.title.raw, stagione: p.s, episodio: p.eps, site: S.site, audio: audioParam() });
       });
     });
     chain.then(function () {
@@ -721,7 +737,7 @@
   function startDownloadMovie(rawT, dispT) {
     S.title = { raw: rawT, disp: dispT };
     startMonitor(dispT);
-    launch({ ricerca: rawT, stagione: '*', episodio: '*', site: S.site })
+    launch({ ricerca: rawT, stagione: '*', episodio: '*', site: S.site, audio: audioParam() })
       .then(function () {
         toast('info', 'Download avviato', dispT);
         renderMonitor();

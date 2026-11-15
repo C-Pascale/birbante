@@ -527,6 +527,28 @@
 .action-bar .summary { flex: 1; min-width: 0; line-height: 1.25; }
 .action-bar .summary strong { display: block; font-family: var(--font-display); font-size: 1.05rem; }
 .action-bar .summary small { color: var(--text-3); font-size: 0.8rem; }
+.audio-pick { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.audio-pick .field-label { display: none; }
+.audio-pick select {
+  padding: 9px 30px 9px 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit; font-weight: 600; font-size: 0.86rem;
+  cursor: pointer;
+}
+.audio-pick select:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: 2px; }
+@media (min-width: 720px) { .audio-pick .field-label { display: inline; } }
+/* Schermi stretti: il menu dell'audio va su una riga sua, sotto riassunto e pulsante */
+@media (max-width: 599px) {
+  .action-bar { flex-wrap: wrap; row-gap: 10px; border-radius: 28px; }
+  .action-bar .summary { flex: 1 1 50%; }
+  .action-bar .btn { order: 2; }
+  .audio-pick { order: 3; flex: 1 1 100%; padding-right: 10px; }
+  .audio-pick .field-label { display: inline; }
+  .audio-pick select { flex: 1; }
+}
 
 /* ── Download: card e righe ──────────────────────────────────────────── */
 .job-list { display: grid; gap: 12px; }

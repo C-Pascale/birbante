@@ -5,7 +5,8 @@
 # = manual.py upstream 1.5.0 + le due patch di progresso (barra e nome episodio).
 # Le patch scrivono "pct|speed|size|segments|episodio" in STATUS_FILE + ".pct",
 # che app.py legge per la barra di avanzamento.
-# In piu': patch lazy per la lista episodi di AnimeUnity (vedi vv_patches.py).
+# In piu': patch lazy per la lista episodi di AnimeUnity (vedi vv_patches.py)
+# e la scelta della lingua audio fatta nella UI (variabile VV_AUDIO).
 
 import os
 import sys
@@ -90,9 +91,34 @@ def _patch_animeunity_episodes():
         print("[manual.py] ATTENZIONE: patch episodi AnimeUnity non applicata", file=sys.stderr)
 
 
+def _apply_audio_choice():
+    """
+    Lingua dell'audio scelta nella UI (variabile VV_AUDIO: it / en / all; vuota = come da config).
+    Da riga di comando (-sa) VibraVid filtra solo le tracce del catalogo gia' scelto; la scelta "con piano"
+    tra i cataloghi (es. StreamingCommunity italiano / inglese) la fa invece il filtro audio del
+    context_tracker, quello che usa anche la GUI di VibraVid. Qui lo si imposta come fa la GUI.
+    Una lingua non disponibile fa fallire l'episodio con un errore chiaro, senza ripiegare su un'altra.
+    """
+    choice = os.environ.get("VV_AUDIO", "").strip().lower()
+    if not choice:
+        return
+    filters = {"it": "it", "en": "en", "all": "it|en"}
+    if choice not in filters:
+        print(f"[manual.py] ERRORE: lingua audio non valida: {choice!r} (valide: it, en, all)", file=sys.stderr)
+        sys.exit(1)
+    try:
+        from VibraVid.core.ui.tracker import context_tracker
+
+        context_tracker.audio_filter = filters[choice]
+    except Exception as e:
+        print(f"[manual.py] ERRORE: scelta della lingua audio non applicata: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 _patch_bar_manager()
 _patch_media_downloader()
 _patch_animeunity_episodes()
+_apply_audio_choice()
 
 # Dalla 1.5.0 upstream avvia tutto con VibraVid.cli.bootstrap.main (gestisce gia' errori e Ctrl+C)
 from VibraVid.cli.bootstrap import main

@@ -63,6 +63,12 @@ espandi_episodi() {
 lancia_download() {
     local eps="$1"
     local args=(-i "$SITE" -s "$RICERCA" --item 0 --close-console true)
+    # Lingua scelta nella UI (VV_AUDIO = it / en / all, solo StreamingCommunity). L'audio lo filtra manual.py;
+    # i sottotitoli seguono la stessa lingua. Vuoto = come da config di VibraVid (ita|eng).
+    case "${VV_AUDIO:-}" in
+        it) args+=(-ss "ita") ;;
+        en) args+=(-ss "eng") ;;
+    esac
     if [ "$SITE" = "animeunity" ]; then
         # AnimeUnity: niente stagione, solo gli episodi
         args+=(-E "$eps")

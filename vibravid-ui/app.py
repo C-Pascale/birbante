@@ -66,6 +66,9 @@ LINK_PAGES = [u.strip() for u in (os.environ.get("VV_SC_LINK_PAGES") or "https:/
 # sito della UI -> parola che deve comparire nel nome del dominio cercato nella pagina
 AUTO_SITES = {"streamingcommunity": "streamingcommunity"}
 
+AUDIO_CHOICES = ('', 'it', 'en', 'all')
+AUDIO_LABELS = {'it': 'ITA', 'en': 'ENG', 'all': 'ITA+ENG'}
+
 domain_lock = threading.Lock()
 _LABEL_RE = re.compile(r'^[a-z0-9]{2,24}$')                      # solo l'estensione: pet, to, build
 _HOST_RE = re.compile(r'^(?:[a-z0-9-]+\.)+[a-z0-9-]{2,}$')       # dominio completo: streamingcommunityz.build
@@ -656,6 +659,11 @@ def start_task():
     site = request.form.get('site', 'streamingcommunity')
     stagione = request.form.get('stagione', '*')
     episodio = request.form.get('episodio', '*')
+    # Lingua dell'audio da scaricare: '' = come da config di VibraVid, oppure it / en / all.
+    # Vale solo per StreamingCommunity (le altre sorgenti non hanno le lingue nel catalogo).
+    audio = request.form.get('audio', '')
+    if audio not in AUDIO_CHOICES or site != 'streamingcommunity':
+        audio = ''
 
     # File di stato per questo specifico job
     # downloader.sh deve leggere la variabile d'ambiente STATUS_FILE
@@ -669,6 +677,7 @@ def start_task():
         "STAGIONE": stagione,
         "EPISODI": episodio,
         "SITE": site,
+        "VV_AUDIO": audio,            # letto da manual.py (filtro audio) e da downloader.sh (sottotitoli)
         "STATUS_FILE": status_file,   # <-- il tuo downloader.sh deve usare questa var
     })
 
@@ -688,6 +697,8 @@ def start_task():
         if episodio and episodio != '*':
             eps = episodio.split(',')
             label += (f"E{int(eps[0]):02d}" if len(eps) == 1 else f" ({len(eps)} ep)")
+    if audio:
+        label += f" · {AUDIO_LABELS[audio]}"
 
     with jobs_lock:
         jobs[job_id] = {
