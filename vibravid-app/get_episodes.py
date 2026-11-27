@@ -47,15 +47,14 @@ def fetch_tv_info(media_id, slug, site="streamingcommunity"):
                 SiteConstantClass.SITE_NAME = property(lambda self: site)
 
         if site == "animeunity":
-            # Niente ricerca: basta l'id. Usiamo la lista episodi corretta di vv_patches
-            # (upstream, con numerazione assoluta, restituisce una lista vuota).
+            # Niente ricerca: basta l'id. Dalla 1.5.1 upstream pagina correttamente la lista episodi
+            # (anche con numerazione assoluta), quindi si usa direttamente il suo scrapper.
             with open(os.devnull, 'w') as devnull:
                 with contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
                     from VibraVid.services.animeunity.scrapper import ScrapeSerieAnime
-                    import vv_patches
                     scraper = ScrapeSerieAnime(str(site_constants.FULL_URL).rstrip('/'))
                     scraper.setup(None, int(media_id), slug)
-                    vv_patches.fetch_all_episodes(scraper)
+                    scraper._fetch_all_episodes()
             if scraper.episodes_cache is None:
                 raise Exception("Elenco episodi AnimeUnity non disponibile")
             print(json.dumps([_anime_payload(scraper.episodes_cache)]))

@@ -1,0 +1,15 @@
+# File ufficiali di VibraVid da cui dipendono le MIE modifiche (usato da vibravid-update).
+# Se una nuova versione ne cambia anche solo uno, l'aggiornamento automatico si ferma e avvisa.
+# Una riga per file (percorso relativo alla cartella vibravid-app). Se finisce con "/" vale per tutta la cartella.
+
+manual.py                                        # lo sostituisco con il mio (barra, nome episodio, lingua)
+VibraVid/cli/bootstrap.py                        # manual.py chiama main() da qui
+VibraVid/cli/run.py                              # opzioni da riga di comando usate da downloader.sh
+VibraVid/utils/frozen.py                         # fix_ld_library_path() usato da manual.py
+VibraVid/core/ui/bar_manager.py                  # patch barra di progresso (DownloadBarManager.handle_progress_line)
+VibraVid/core/velora/downloader.py               # patch nome episodio (MediaDownloader.start_download)
+VibraVid/core/ui/tracker.py                      # scelta lingua audio (context_tracker.audio_filter)
+VibraVid/services/_base/tv_download_manager.py   # usa audio_filter per le serie
+VibraVid/services/streamingcommunity/downloader.py  # usa audio_filter per i film
+VibraVid/services/_base/site_costant.py          # site_constants, usato da search_json.py e get_episodes.py
+VibraVid/services/animeunity/scrapper.py         # get_episodes.py usa ScrapeSerieAnime
