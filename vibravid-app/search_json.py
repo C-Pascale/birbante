@@ -67,17 +67,18 @@ def search_and_return_json(query, site="streamingcommunity"):
             # Se il conteggio episodi è vuoto o sballato, metti 0 senza crashare
             try: ep_count = int(ep_raw)
             except: ep_count = 0
-            if item_url and str(item_url).startswith('http'):
+            if site == "animeunity":
+                # Dalla 1.5.1 l'URL dell'entry e' ".../anime/<id>" senza slug: la UI vuole ".../anime/<id>-<slug>"
+                direct_url = f"{base_url}/anime/{item_id}-{slug}"
+                lang = "IT"
+                item_type = "tv"
+            elif item_url and str(item_url).startswith('http'):
                 # The site's own search (e.g. mediasetinfinity) already returned a
                 # complete, correct URL on the Entries object — use it as-is instead
                 # of guessing a "/titles/id-slug" pattern that only matches
                 # streamingcommunity/animeunity and silently falls back to the wrong
                 # domain (animeunity.so) for every other site.
                 direct_url = str(item_url)
-            elif site == "animeunity":
-                direct_url = f"{base_url}/anime/{item_id}-{slug}"
-                lang = "IT"
-                item_type = "tv"
             else:
                 direct_url = f"{base_url}/titles/{item_id}-{slug}"
             results_list.append({"title": f"{name} [{lang}]", "year": year, "type": item_type, "url": direct_url, "episodes_count": ep_count, "image": _cover(item)})
