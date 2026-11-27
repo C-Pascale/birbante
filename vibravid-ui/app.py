@@ -35,6 +35,23 @@ def _portal_url():
     return u if u.startswith(('http://', 'https://')) else ''
 
 
+_VERSION_FILE = os.path.join(os.path.dirname(os.path.dirname(DOMAINS_FILE)), "VibraVid", "utils", "upload", "version.py")
+_version_cache = {}
+
+
+def _vibravid_version():
+    """Versione di VibraVid che sta girando (letta da VibraVid/utils/upload/version.py; vuota se non si legge)."""
+    try:
+        mtime = os.path.getmtime(_VERSION_FILE)
+        if _version_cache.get("mtime") != mtime:
+            with open(_VERSION_FILE, encoding="utf-8") as f:
+                m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', f.read(), re.M)
+            _version_cache.update(mtime=mtime, value=m.group(1) if m else "")
+        return _version_cache.get("value", "")
+    except OSError:
+        return ""
+
+
 @app.context_processor
 def inject_asset():
     """asset('css/base.css') -> /static/css/base.css?v=<data modifica>: il browser
@@ -45,7 +62,7 @@ def inject_asset():
         except OSError:
             v = 0
         return url_for('static', filename=path) + '?v=' + str(v)
-    return dict(asset=asset, portal_url=_portal_url())
+    return dict(asset=asset, portal_url=_portal_url(), vv_version=_vibravid_version())
 
 
 # -------------------------------------------------------
@@ -487,6 +504,10 @@ def cleanup_jobs():
 # -------------------------------------------------------
 # Routes Flask
 # -------------------------------------------------------
+
+@app.route('/api/version')
+def api_version():
+    return jsonify({"vibravid": _vibravid_version()})
 
 @app.route('/')
 def index():
