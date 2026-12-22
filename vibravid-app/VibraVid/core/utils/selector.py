@@ -8,18 +8,28 @@ from types import SimpleNamespace
 
 from VibraVid.core.utils.codec import DV_CODEC_PREFIXES, get_codec_token
 from VibraVid.core.utils.language import canonical_iso639_2, resolve_iso639_1, resolve_locale
-from VibraVid.core.utils.subtitle_flags import FLAG_ORDER, SubFlags, flags_satisfy
+from VibraVid.core.utils.resolution import parse_height, stream_height
+from VibraVid.core.utils.subtitle_flags import (
+    AD,
+    AUDIO_WORDS,
+    FLAG_ORDER,
+    NORMAL,
+    REQUEST_WORDS,
+    SubFlags,
+    flags_satisfy,
+    split_lang_flags,
+    split_request,
+)
 from VibraVid.utils import config_manager
 
 logger = logging.getLogger(__name__)
 
-_RES_TOKEN_RE = re.compile(r"^(\d+)[pP]?$")
 _AUDIO_SLOT_TOKEN_RE = re.compile(r"^(\d+)([A-Za-z][A-Za-z_-]*)$")
 _AUDIO_SLOT_RESERVED = {"best", "worst", "all", "false", "default", "non-default"}
 NON_MUXABLE_AUDIO_CODECS = frozenset({"dtsx"})
 NON_MUXABLE_AUDIO_ID_PREFIXES = ("dts-x", "atmos")
 _UNSUPPORTED_VIDEO_CODEC_PREFIXES = ("vp09", "vp90", "vp08", "av01", "av1")
-_LANG_FLAG_AFFIXES = frozenset(FLAG_ORDER)
+_LANG_FLAG_AFFIXES = frozenset(REQUEST_WORDS)
 _CODEC_FAMILIES = {
     "hevc": ("hvc1", "hev1", "hevc", "h265"),
     "avc": ("avc1", "avc3", "avc", "h264"),
@@ -48,26 +58,51 @@ def split_audio_slots(raw: str) -> dict[int, str] | None:
     return {num: "|".join(langs) for num, langs in slots.items()}
 
 
-def filter_language_order(raw: str, stream_type: str) -> list[str]:
-    """Language tokens of a select_audio/select_subtitle value in the order they rank: as written ("ita|eng", "ita eng", "l=ita|eng"), slots by number ("2eng|1ita" -> ita, eng). Empty for filters that name no language ("best", "all", "false", a codec or an id)."""
-    r = (raw or "").strip()
-    if not r or r.lower() in _AUDIO_SLOT_RESERVED:
-        return []
-
-    slots = split_audio_slots(r)
-    langs = "|".join(slots[num] for num in sorted(slots)) if slots else (FilterSpec.parse(r, stream_type).langs or "")
-    return [t for t in re.split(r"[|\s]+", langs) if t and t.lower() not in ("best", "worst")]
+def split_filter_groups(raw) -> list[str]:
+    """The independent filters of a value, separated by ";": "ita|eng,AAC;ger,EAC3" -> ["ita|eng,AAC", "ger,EAC3"]. A value without ";" is one group."""
+    text = str(raw or "").strip()
+    return [group.strip() for group in text.split(";") if group.strip()] or [text]
 
 
-def _height(s) -> int:
-    h = getattr(s, "height", 0) or 0
-    if h:
-        return h
-    res = getattr(s, "resolution", "") or ""
-    try:
-        return int(res.lower().replace("p", "").split("x")[-1])
-    except (ValueError, IndexError):
-        return 0
+def _audio_language_tokens(langs: str) -> str:
+    """The languages of an audio filter's tokens: "ita_normal|ad" -> "ita". "ad" and "normal" alone name no language, "_normal" only narrows one."""
+    kept: list[str] = []
+    for token in re.split(r"[|\s]+", langs or ""):
+        lowered = token.lower()
+        if not token or lowered in AUDIO_WORDS:
+            continue
+        if lowered.endswith(f"_{NORMAL}"):
+            token = token[: -len(NORMAL) - 1]
+        kept.append(token)
+    return "|".join(kept)
+
+
+def filter_language_groups(raw: str, stream_type: str, keep_words: bool = False) -> list[str]:
+    """The languages a filter asks for, "|"-joined, one entry per exclusive-priority slot ("1ita|2eng" -> ["ita", "eng"]) or one for a plain filter ("ita|eng,AAC" -> ["ita|eng"]). With ";" groups every group is downloaded, so their languages come as one entry ("ita|eng,AAC;ger,EAC3" -> ["ita|eng|ger"]). Empty for filters that name no language ("best", "all", "false", a codec or an id).
+
+    For audio the words "ad" / "normal" name no language and "ita_normal" is "ita", unless *keep_words* (to match a track against the filter).
+    """
+    groups = split_filter_groups(raw)
+    found: list[str] = []
+    for group in groups:
+        if group.lower() in _AUDIO_SLOT_RESERVED:
+            continue
+        slots = split_audio_slots(group)
+        found += [slots[num] for num in sorted(slots)] if slots else [FilterSpec.parse(group, stream_type).langs or ""]
+    if stream_type == "audio" and not keep_words:
+        found = [_audio_language_tokens(langs) for langs in found]
+    found = [langs for langs in found if langs]
+    return ["|".join(found)] if len(groups) > 1 and found else found
+
+
+def filter_language_order(raw: str, stream_type: str, keep_words: bool = False) -> list[str]:
+    """Language tokens of a select_audio/select_subtitle value in the order they rank: as written ("ita|eng", "ita eng", "l=ita|eng"), slots by number ("2eng|1ita" -> ita, eng), ";" groups one after the other. Empty for filters that name no language ("best", "all", "false", a codec or an id)."""
+    tokens: list[str] = []
+    for langs in filter_language_groups(raw, stream_type, keep_words):
+        for token in re.split(r"[|\s]+", langs):
+            if token and token.lower() not in ("best", "worst") and token not in tokens:
+                tokens.append(token)
+    return tokens
 
 
 def _bitrate(s) -> int:
@@ -285,10 +320,10 @@ class FilterSpec:
                     spec.select_best = False
 
                 # Now parse the constraint part (first part)
-                res_m = _RES_TOKEN_RE.match(constraint_part)
-                if res_m:
+                height = parse_height(constraint_part)
+                if height is not None:
                     # Video height constraint: "1080|best" (also accepts "1080p|best")
-                    spec.res = res_m.group(1)
+                    spec.res = str(height)
                     return spec
                 else:
                     # Language/audio constraint: "ita|best"
@@ -296,9 +331,9 @@ class FilterSpec:
                     return spec
 
         # Original logic for resolution constraint
-        res_m = _RES_TOKEN_RE.match(primary)
-        if res_m:
-            spec.res = res_m.group(1)
+        height = parse_height(primary)
+        if height is not None:
+            spec.res = str(height)
             return spec
 
         # Original logic for codec-only patterns
@@ -369,6 +404,13 @@ class FilterSpec:
 # ─────────────────────────────────────────────────────────────────────────────
 # Selection result
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def video_filter_height(spec: str | None = None) -> int:
+    """The height a video filter asks for (``1080``, ``4k,HEVC``, ``r=2160:f=best``), 0 when it names none (best, worst, a codec). Default: the run's ``select_video`` / ``-sv``. For services that must choose the codec, the DRM or the file before there is a manifest to select from."""
+    if spec is None:
+        spec = config_manager.config.get("DOWNLOAD", "select_video", default="")
+    return parse_height(FilterSpec.parse(str(spec or ""), "video").res) or 0
 
 
 @dataclass
@@ -586,7 +628,7 @@ def _nearest_by_res(streams: list, res: str):
         return None
 
     def _distance(s):
-        h = _height(s)
+        h = stream_height(s)
         w = getattr(s, "width", 0) or 0
         return min(abs(h - target), abs(w - target)) if (h or w) else abs(target)
 
@@ -598,7 +640,7 @@ def _matches_res(s, res: str) -> bool:
         target = int(res)
     except (ValueError, TypeError):
         return False
-    h = _height(s)
+    h = stream_height(s)
     w = getattr(s, "width", 0) or 0
     return h == target or w == target
 
@@ -666,6 +708,18 @@ def _matches_lang(s, langs: str) -> bool:
     rl_iso = canonical_iso639_2(rl_base) if rl_base else "und"
 
     for t in tokens:
+        if t in AUDIO_WORDS:
+            # "ad" / "normal" alone: the audio description / the main audio of every language
+            if bool(getattr(s, "is_ad", False)) == (t == AD):
+                return True
+            continue
+
+        if t.endswith(f"_{NORMAL}"):
+            # "<lang>_normal" asks for the main audio of that language, never its description
+            if getattr(s, "is_ad", False):
+                continue
+            t = t[: -len(NORMAL) - 1]
+
         if t.endswith("_ad"):
             # "<lang>_ad" asks for the audio description of that language
             if not getattr(s, "is_ad", False):
@@ -763,20 +817,17 @@ def _canon_lang_token(token: str) -> str:
 
 
 def _parse_subtitle_lang_requests(langs: str) -> list[tuple[str, set]]:
-    """Parse subtitle language requests into a list of (base_lang, flags) tuples."""
+    """Parse subtitle language requests into a list of (base_lang, flags) tuples; base_lang is "" for a token of flags only ("forced", "sdh", "normal"), which asks for every language."""
     requests: list[tuple[str, set]] = []
     seen: set = set()
 
     for raw in [t.strip().lower() for t in re.split(r"[|\s]+", langs or "") if t.strip()]:
-        parts = [p for p in raw.split("_") if p]
-        if not parts:
+        base_raw, flags = split_request(raw)
+        if not base_raw and not flags:
             continue
 
-        base_raw = parts[0]
-        flags = {p for p in parts[1:] if p in FLAG_ORDER}
-
-        base = _canon_lang_token(base_raw)
-        if not base:
+        base = _canon_lang_token(base_raw) if base_raw else ""
+        if base_raw and not base:
             continue
 
         key = (base, tuple(sorted(flags)))
@@ -789,8 +840,8 @@ def _parse_subtitle_lang_requests(langs: str) -> list[tuple[str, set]]:
 
 
 def _subtitle_matches_request(s, base: str, req_flags: set) -> bool:
-    """Check if a subtitle stream matches the requested base language and flags."""
-    if not _matches_lang(s, base):
+    """Check if a subtitle stream matches the requested base language ("" = any language) and flags."""
+    if base and not _matches_lang(s, base):
         return False
 
     if not req_flags:
@@ -811,9 +862,47 @@ def tag_matches_filter(raw: str, stream_type: str, language: str, forced: bool =
     if value.lower() == "false":
         return False
 
+    if stream_type == "audio":
+        # An audio track has no subtitle flags: "ita_ad" / "ad" / "normal" / "ita_normal" look at its description flag only
+        clean, flags = split_lang_flags(language)
+        track = SimpleNamespace(language=clean or language, resolved_language=clean or language, is_ad=AD in flags)
+        return _matches_lang(track, "|".join(filter_language_order(value, stream_type, keep_words=True)))
+
     track = SimpleNamespace(language=language, resolved_language=language, forced=forced, is_cc=cc, is_sdh=sdh, is_hi=hi)
     requests = _parse_subtitle_lang_requests("|".join(filter_language_order(value, stream_type)))
     return any(_subtitle_matches_request(track, base, flags) for base, flags in requests)
+
+
+def _pick_subtitles(subs: list, base: str, req_flags: set, used_ids: set) -> list:
+    """The subtitles one request selects, marked selected and not already in *used_ids*.
+
+    Flags with a language ("ita_forced"): the one best matching track. Flags alone ("forced", "normal"): the best matching
+    track of every language. A plain language ("ita"): one best track per variant, so CC + Forced + SDH + plain come without
+    duplicate copies. sdh and hi are interchangeable when matching, but the track that spells the requested flags wins.
+    """
+    pool = [s for s in subs if _subtitle_matches_request(s, base, req_flags)]
+    if not pool:
+        return []
+
+    def group_of(s) -> object:
+        if not req_flags:
+            return _subtitle_variant_key(s)
+        return "" if base else _subtitle_lang_key(s)
+
+    groups: dict = {}
+    for s in pool:
+        groups.setdefault(group_of(s), []).append(s)
+
+    picks: list = []
+    for group in groups.values():
+        pick = sorted(group, key=lambda t: (req_flags <= _subtitle_flags(t), _subtitle_pref_score(t)), reverse=True)[0]
+        sid = _stream_id(pick) or id(pick)
+        if sid in used_ids:
+            continue
+        used_ids.add(sid)
+        pick.selected = True
+        picks.append(pick)
+    return picks
 
 
 def _subtitle_variant_key(s) -> tuple[str, ...]:
@@ -868,6 +957,7 @@ class StreamSelector:
         self._dv_top_tier_tolerance = dv_top_tier_tolerance
         self._codec_priority = [family for family in map(_codec_family, codec_priority or []) if family]
         self.no_match = False
+        self.audio_picks: list = []  # the audio tracks apply() selected, in the order of the filter (its ";" groups one after the other)
 
     def apply(self, streams: list) -> tuple[str, str, str]:
         """Mark stream.selected and return (sv, sa, ss) formatter strings."""
@@ -894,12 +984,8 @@ class StreamSelector:
 
         rv = self._select_video(muxable, pv)
 
-        audio_slots = split_audio_slots(self._af)
-        if audio_slots is not None:
-            ra = self._select_audio_slotted(muxable, audio_slots)
-        else:
-            pa = FilterSpec.parse(self._af, "audio")
-            ra = self._select_audio(muxable, pa)
+        ra = self._select_audio_groups(muxable, self._af)
+        self.audio_picks = list(ra.streams)
 
         subtitle_slots = split_audio_slots(self._sf)
         if subtitle_slots is not None:
@@ -974,7 +1060,7 @@ class StreamSelector:
 
         kept = [s for s in videos if not unwanted(s)]
         if kept and len(kept) != len(videos):
-            dropped = [f"{_height(s)}p/{_codecs(s)}" for s in videos if unwanted(s)]
+            dropped = [f"{stream_height(s)}p/{_codecs(s)}" for s in videos if unwanted(s)]
             logger.info(f"StreamSelector: dropped unsupported video variant(s): {', '.join(dropped)}")
         return kept or videos
 
@@ -991,15 +1077,15 @@ class StreamSelector:
 
         dropped_ids = {id(s) for s in dropped}
         kept = [s for s in streams if id(s) not in dropped_ids]
-        labels = [f"{getattr(s, 'type', '?')} {_height(s) or _language(s) or ''}".strip() for s in dropped]
+        labels = [f"{getattr(s, 'type', '?')} {stream_height(s) or _language(s) or ''}".strip() for s in dropped]
         logger.info(f"StreamSelector: dropped {len(dropped)} unencrypted audio/video stream(s) (likely ad break(s)): {', '.join(labels)}")
         return kept
 
     @staticmethod
     def _drop_rogue_top_tier(videos: list, tolerance: float) -> list:
         """Drop the top video tier when its height disagrees with the Dolby Vision one."""
-        dv_heights = {_height(s) for s in videos if _is_dv(s) and _height(s)}
-        heights = {_height(s) for s in videos if _height(s)}
+        dv_heights = {stream_height(s) for s in videos if _is_dv(s) and stream_height(s)}
+        heights = {stream_height(s) for s in videos if stream_height(s)}
         if not dv_heights or not heights:
             return videos
 
@@ -1008,7 +1094,7 @@ class StreamSelector:
         if top == dv_top or abs(top - dv_top) > dv_top * tolerance:
             return videos
 
-        dropped = [s for s in videos if _height(s) == top and not _is_dv(s)]
+        dropped = [s for s in videos if stream_height(s) == top and not _is_dv(s)]
         if not dropped:
             return videos
 
@@ -1037,7 +1123,7 @@ class StreamSelector:
             non_dv = [s for s in videos if not _is_dv(s)]
             if non_dv:
                 videos = non_dv  # prefer an HDR base; an all-DV pool falls through and picks best DV directly
-        logger.debug(f"Video available: {[f'{_height(s)}p/{_codecs(s)}' for s in videos]} | filter: id={spec.id} res={spec.res} codec={spec.codec} bitrate=[{spec.bitrate_min},{spec.bitrate_max}] all={spec.select_all} drop={spec.drop} default={spec.select_default}")
+        logger.debug(f"Video available: {[f'{stream_height(s)}p/{_codecs(s)}' for s in videos]} | filter: id={spec.id} res={spec.res} codec={spec.codec} bitrate=[{spec.bitrate_min},{spec.bitrate_max}] all={spec.select_all} drop={spec.drop} default={spec.select_default}")
 
         if spec.drop or not videos:
             result.drop = True
@@ -1051,7 +1137,7 @@ class StreamSelector:
                 logger.info(f"StreamSelector video: bitrate=[{spec.bitrate_min},{spec.bitrate_max}] — no match, ignoring range")
 
         if self._minimum_video_height:
-            eligible = [s for s in videos if _height(s) >= self._minimum_video_height]
+            eligible = [s for s in videos if stream_height(s) >= self._minimum_video_height]
             if eligible:
                 videos = eligible
                 logger.info(
@@ -1167,7 +1253,7 @@ class StreamSelector:
         if spec.res and not spec.explicit_fallback:
             s = _nearest_by_res(videos, spec.res)
             if s:
-                logger.info(f"StreamSelector video: res={spec.res} — no exact match, using nearest available ({_height(s)}p)")
+                logger.info(f"StreamSelector video: res={spec.res} — no exact match, using nearest available ({stream_height(s)}p)")
         elif had_constraints:
             result.select_best = spec.fallback_to_best
             s = pick_fallback(videos)
@@ -1177,7 +1263,7 @@ class StreamSelector:
         if s:
             s.selected = True
             result.streams = [s]
-            actual_h = _height(s)
+            actual_h = stream_height(s)
             if had_constraints and actual_h:
                 result.matched_res = str(actual_h)
         return result
@@ -1193,7 +1279,7 @@ class StreamSelector:
             key=lambda stream: (
                 int(self._prefer_hdr10 and _is_hdr10(stream)),
                 int(self._prefer_h265 and _is_h265(stream)),
-                _height(stream),
+                stream_height(stream),
                 self._codec_rank(stream),
                 _bitrate(stream),
             ),
@@ -1346,6 +1432,56 @@ class StreamSelector:
         result.matched_ids = _collect_ids(result.streams)
         return result
 
+    def _select_audio_filter(self, streams: list, raw: str) -> SelectionResult:
+        """One audio filter: exclusive-priority slots ("1ita|2eng") or a plain FilterSpec."""
+        slots = split_audio_slots(raw)
+        if slots is not None:
+            return self._select_audio_slotted(streams, slots)
+        return self._select_audio(streams, FilterSpec.parse(raw, "audio"))
+
+    def _select_audio_groups(self, streams: list, raw: str) -> SelectionResult:
+        """Audio filters separated by ";", each applied on its own and the picks added together: "ita|eng,AAC;ger,EAC3" takes ita and eng in AAC and ger in EAC3."""
+        groups = split_filter_groups(raw)
+        if len(groups) == 1:
+            return self._select_audio_filter(streams, groups[0])
+
+        audios = [s for s in streams if getattr(s, "type", "") == "audio"]
+        picked: list = []
+        codecs: set = set()
+        no_match = False
+        for group in groups:
+            langs = "|".join(filter_language_groups(group, "audio"))
+            # A group that names languages only looks at those: "ger,EAC3" never takes the EAC3 of another language
+            pool = [s for s in audios if _matches_lang(s, langs)] if langs else audios
+            if not pool:
+                logger.info(f"StreamSelector audio group {group!r}: no track in lang={langs!r}")
+                no_match = no_match or self._strict_no_match
+                continue
+
+            result = self._select_audio_filter(pool, group)
+            if langs and not result.streams and not self._strict_no_match:
+                # The language is there, only not in the requested codec: keep the language
+                logger.info(f"StreamSelector audio group {group!r}: no match, taking the best track of lang={langs!r}")
+                self._mark_best_per_lang(pool, True)
+                result = SelectionResult(streams=[s for s in pool if s.selected])
+
+            no_match = no_match or result.no_match
+            codecs.add(result.matched_codec)
+            picked += [s for s in result.streams if all(s is not p for p in picked)]
+            logger.info(f"StreamSelector audio group {group!r}: {[f'{_language(s)}/{_codecs(s)}' for s in result.streams]}")
+
+        combined = SelectionResult(streams=picked)
+        if not picked:
+            combined.drop = True
+            combined.no_match = no_match
+            return combined
+
+        combined.matched_ids = _collect_ids(picked)
+        combined.matched_langs = _actual_langs(picked) or None
+        combined.matched_codec = codecs.pop() if len(codecs) == 1 else None
+        combined.no_match = no_match and self._strict_no_match
+        return combined
+
     def _select_audio_slotted(self, streams: list, slots: dict[int, str]) -> SelectionResult:
         """Exclusive-priority audio selection, e.g. select_audio="1ita|2eng"."""
         result = SelectionResult()
@@ -1438,37 +1574,7 @@ class StreamSelector:
             used_ids: set = set()
 
             for base, req_flags in requests:
-                pool = [s for s in subs if _subtitle_matches_request(s, base, req_flags)]
-                if not pool:
-                    continue
-
-                # Explicit flags (e.g. it_forced) are strict: choose one best matching track.
-                if req_flags:
-                    # sdh and hi are interchangeable when matching, but the track that spells the requested flags wins
-                    pick = sorted(pool, key=lambda t: (req_flags <= _subtitle_flags(t), _subtitle_pref_score(t)), reverse=True)[0]
-                    sid = _stream_id(pick) or id(pick)
-                    if sid in used_ids:
-                        continue
-                    used_ids.add(sid)
-                    pick.selected = True
-                    selected.append(pick)
-                    continue
-
-                # Plain language request (e.g. "it"): keep one best track per subtitle variant
-                # so we can download CC + Forced + SDH + Plain without duplicate copies.
-                variants: dict = {}
-                for s in pool:
-                    vkey = _subtitle_variant_key(s)
-                    variants.setdefault(vkey, []).append(s)
-
-                for _vkey, vpool in variants.items():
-                    pick = sorted(vpool, key=_subtitle_pref_score, reverse=True)[0]
-                    sid = _stream_id(pick) or id(pick)
-                    if sid in used_ids:
-                        continue
-                    used_ids.add(sid)
-                    pick.selected = True
-                    selected.append(pick)
+                selected += _pick_subtitles(subs, base, req_flags, used_ids)
 
             if selected:
                 result.streams = self._apply_default_filter(selected, spec)
@@ -1512,36 +1618,7 @@ class StreamSelector:
             used_ids: set = set()
 
             for base, req_flags in requests:
-                pool = [s for s in subs if _subtitle_matches_request(s, base, req_flags)]
-                if not pool:
-                    continue
-
-                if req_flags:
-                    # sdh and hi are interchangeable when matching, but the track that spells the requested flags wins
-                    pick = sorted(pool, key=lambda t: (req_flags <= _subtitle_flags(t), _subtitle_pref_score(t)), reverse=True)[0]
-                    sid = _stream_id(pick) or id(pick)
-                    if sid in used_ids:
-                        continue
-                    used_ids.add(sid)
-                    pick.selected = True
-                    selected.append(pick)
-                    continue
-
-                # Plain language slot (e.g. "1it"): keep one best track per subtitle
-                # variant, same as the non-slot plain-language branch above.
-                variants: dict = {}
-                for s in pool:
-                    vkey = _subtitle_variant_key(s)
-                    variants.setdefault(vkey, []).append(s)
-
-                for vpool in variants.values():
-                    pick = sorted(vpool, key=_subtitle_pref_score, reverse=True)[0]
-                    sid = _stream_id(pick) or id(pick)
-                    if sid in used_ids:
-                        continue
-                    used_ids.add(sid)
-                    pick.selected = True
-                    selected.append(pick)
+                selected += _pick_subtitles(subs, base, req_flags, used_ids)
 
             if not selected:
                 logger.info(f"StreamSelector subtitle slot {slot_num} lang={langs!r} — no match, trying next slot")
@@ -1572,7 +1649,7 @@ class StreamSelector:
             result.streams = [s]
             result.matched_codec = codec
             if res is not None:
-                actual_h = _height(s)
+                actual_h = stream_height(s)
                 result.matched_res = str(actual_h) if actual_h else res
             real_id = _stream_id(s)
             if real_id:
@@ -1611,13 +1688,13 @@ class StreamSelector:
 
         companion.dv_companion = True
         companion.dv_companion_quality = quality
-        logger.info(f"StreamSelector: marked DV companion {_height(companion)}p/{_codecs(companion)} (quality={quality!r})")
+        logger.info(f"StreamSelector: marked DV companion {stream_height(companion)}p/{_codecs(companion)} (quality={quality!r})")
 
 def _best(streams: list):
     """Best video stream by resolution/bitrate -- Dolby Vision wins outright if it objectively is the best."""
     if not streams:
         return None
-    return max(streams, key=lambda stream: (_height(stream), _bitrate(stream)))
+    return max(streams, key=lambda stream: (stream_height(stream), _bitrate(stream)))
 
 
 def _worst(streams: list):

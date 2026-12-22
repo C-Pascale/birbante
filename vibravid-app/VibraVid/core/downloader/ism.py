@@ -109,7 +109,7 @@ class ISM_Downloader(BaseDownloader):
         seen: dict[str, set] = {DRMType.WIDEVINE: set(), DRMType.PLAYREADY: set()}
 
         for s in streams:
-            if not (getattr(s, "selected", False) or getattr(s, "dv_companion", False)):
+            if not (getattr(s, "selected", False) or getattr(s, "dv_companion", False) or getattr(s, "extra_quality", "")):
                 continue
 
             drm = getattr(s, "drm", None)
@@ -250,6 +250,10 @@ class ISM_Downloader(BaseDownloader):
         if no_match is not None:
             return no_match
 
+        without_download = self._without_download()
+        if without_download is not None:
+            return without_download
+
         # ── DRM key fetch ─────────────────────────────────────────────────────
         raw_ism = (
             str(self.media_downloader.raw_ism)
@@ -282,11 +286,12 @@ class ISM_Downloader(BaseDownloader):
         # ── Download ──────────────────────────────────────────────────────────
         self._log_tracks_json(streams, keys, self.ism_url)
 
-        if SKIP_DOWNLOAD or context_tracker.skip_download or context_tracker.capture_keys is not None or context_tracker.export_file is not None:
+        if SKIP_DOWNLOAD or context_tracker.skip_download or context_tracker.capture_keys is not None or context_tracker.exporting:
             return self._skip_download_result()
 
         self._create_media_players()
 
+        self._warn_low_disk(streams)
         self._update_status("Downloading ...")
         print()
 

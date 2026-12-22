@@ -14,6 +14,9 @@ from .._library_paths import titleize_name
 from ..models import WatchlistItem
 
 logger = logging.getLogger(__name__)
+__all__ = [
+    "cinema_download", "cinema_search", "cinema_watchlist", "cinema_system", "cinema_logs",
+]
 
 
 def _duotone(text: str) -> tuple[str, str]:
@@ -105,14 +108,17 @@ def cinema_search(request: HttpRequest) -> HttpResponse:
 
 def cinema_watchlist(request: HttpRequest) -> HttpResponse:
     """Watchlist: grid of watchlist items with status and actions."""
+    from VibraVid.core.utils.quality import max_selectable_quality, selectable_qualities
+
     from ..watchlist_auto import WATCHLIST_INTERVALS, _get_interval_seconds, watchlist_scan_running
 
     items = _watchlist_tiles()
     interval = _get_interval_seconds()
-    targets = {"1080p", "720p", "480p"}
+    ceiling = max_selectable_quality()
+    targets = set(selectable_qualities())  # standard steps up to the ceiling (1440p = 2K, 2160p = 4K)
     targets.update(i["quality"] for i in items
                    if i["quality"].endswith("p") and i["quality"][:-1].isdigit()
-                   and 0 < int(i["quality"][:-1]) <= 1080 and i["quality"] != "360p")
+                   and 0 < int(i["quality"][:-1]) <= ceiling and i["quality"] != "360p")
 
     return render(request, "searchapp/cinema_watchlist.html", {
         "nav_active": "watchlist",
@@ -144,7 +150,7 @@ def _conf_text(filename: str) -> str:
         with open(_os.path.join(_conf_dir(), filename), encoding="utf-8") as fh:
             return fh.read()
     except OSError as exc:
-        logger.warning("Conf/%s non leggibile: %s", filename, exc)
+        logger.warning(f"Conf/{filename} non leggibile: {exc}")
         return f"# Non riesco a leggere {filename}: {exc}"
 
 
@@ -166,7 +172,7 @@ def cinema_system(request: HttpRequest) -> HttpResponse:
             if get_site_extra_args_schema(p["name"]):
                 cli_option_providers.append(p)
         except Exception:
-            logger.exception("Impossibile leggere le opzioni CLI per '%s'", p["name"])
+            logger.exception(f"Impossibile leggere le opzioni CLI per '{p['name']}'")
 
     disabled = sorted(hidden_services())
 
@@ -210,8 +216,3 @@ def cinema_logs(request: HttpRequest) -> HttpResponse:
     return render(request, "searchapp/cinema_logs.html", {
         "nav_active": "logs",
     })
-
-
-__all__ = [
-    "cinema_download", "cinema_search", "cinema_watchlist", "cinema_system", "cinema_logs",
-]

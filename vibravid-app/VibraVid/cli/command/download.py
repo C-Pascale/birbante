@@ -16,12 +16,26 @@ from VibraVid.core.downloader.util._detect import (
 )
 from VibraVid.core.drm.system import DRMType
 from VibraVid.core.ui.tracker import context_tracker
+from VibraVid.core.utils.subtitle_flags import REQUEST_WORDS
 from VibraVid.setup import get_deno_path
 from VibraVid.utils import config_manager
-from VibraVid.utils.http_client import get_proxy_url
 
 logger = logging.getLogger(__name__)
 console = Console()
+
+
+def _yt_dlp_sub_langs(spec: str | None) -> list[str]:
+    """-ss as yt-dlp --sub-langs: the languages only (``ita_forced`` -> ``ita``). Flag words alone (forced, sdh, cc, normal) name no language, and yt-dlp sites do not mark forced or SDH subtitles."""
+    langs: list[str] = []
+    tokens = [t for t in re.split(r"[,|\s]+", spec or "") if t]
+    for token in tokens:
+        first = token.split("_", 1)[0]
+        if first and (first.lower() not in REQUEST_WORDS or first.lower() == "hi") and first not in langs:
+            langs.append(first)
+
+    if tokens and not langs:
+        console.print(f"[yellow]-ss {spec}: yt-dlp sites do not mark forced / SDH subtitles, so no subtitle language is requested.")
+    return langs
 
 
 def _import_output_path(media, output: str | None) -> str:
@@ -254,8 +268,6 @@ def handle_direct_download(args) -> bool:
                 return True, False
 
         elif url_type == "yt-dlp":
-            use_proxy = getattr(args, "use_proxy", False)
-            proxy_url = get_proxy_url() if use_proxy else None
             list_formats = bool(getattr(args, "list_formats", False))
             interactive_format = bool(getattr(args, "interactive_format", False))
 
@@ -268,9 +280,8 @@ def handle_direct_download(args) -> bool:
                     cookies_from_browser=getattr(args, "cookies_from_browser", None),
                     cookies_file=getattr(args, "cookies_file", None),
                     extractor_args=getattr(args, "extractor_args", None),
-                    proxy=proxy_url,
                     format_spec=getattr(args, "format", None),
-                    subtitle_langs=[t for t in re.split(r"[,|\s]+", getattr(args, "subtitle", None) or "") if t],
+                    subtitle_langs=_yt_dlp_sub_langs(getattr(args, "subtitle", None)),
                     write_subs=bool(getattr(args, "write_subs", False)),
                     write_auto_subs=bool(getattr(args, "write_auto_subs", False)),
                     list_formats=list_formats,
@@ -296,9 +307,8 @@ def handle_direct_download(args) -> bool:
                 cookies_from_browser=getattr(args, "cookies_from_browser", None),
                 cookies_file=getattr(args, "cookies_file", None),
                 extractor_args=getattr(args, "extractor_args", None),
-                proxy=proxy_url,
                 format_spec=getattr(args, "format", None),
-                subtitle_langs=[t for t in re.split(r"[,|\s]+", getattr(args, "subtitle", None) or "") if t],
+                subtitle_langs=_yt_dlp_sub_langs(getattr(args, "subtitle", None)),
                 write_subs=bool(getattr(args, "write_subs", False)),
                 write_auto_subs=bool(getattr(args, "write_auto_subs", False)),
                 list_formats=False,

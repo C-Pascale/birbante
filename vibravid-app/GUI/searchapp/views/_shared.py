@@ -1,6 +1,7 @@
 # 06.06.25
 
 import concurrent.futures
+import contextlib
 import inspect
 import json
 import logging
@@ -10,16 +11,22 @@ import time
 import uuid
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.contrib import messages
 from django.http import HttpRequest, HttpResponse
+from django.http.request import validate_host
 from django.shortcuts import redirect
 from django.utils import timezone
 from searchapp.api import get_api, get_available_sites, get_site_categories
 from searchapp.api.base import Entries
 
 from VibraVid.cli.command.equivalent_command import equivalent_command_builder
+from VibraVid.core.run_plan import RunPlan
 from VibraVid.core.ui.manual_tracks import manual_track_broker
+from VibraVid.core.ui.outcome import FILE_EXISTS, DownloadOutcome, collect_outcome
+from VibraVid.core.ui.pair_codes import BrokerSink, bind_pair_sink
 from VibraVid.core.ui.tracker import context_tracker, download_tracker
 from VibraVid.core.utils.audio_selection import (
     audio_filter_for_selection,
@@ -27,6 +34,7 @@ from VibraVid.core.utils.audio_selection import (
     filter_series_audio,
     normalize_audio_language,
 )
+from VibraVid.restream import base_url, setup_problem
 from VibraVid.services._base.site_extra_args import (
     get_site_extra_args_schema as get_site_extra_args_schema,
 )
@@ -58,6 +66,23 @@ _recent_webhooks = {}
 _recent_webhooks_lock = threading.Lock()
 _WEBHOOK_DEDUP_WINDOW = 300
 _GLOBAL_SEARCH_TIMEOUT = 45
+NOTHING_DOWNLOADED = "Nothing was downloaded: see the Logs page"
+_MEDIA_KINDS = {
+    'film': 'movie', 'movie': 'movie', 'ova': 'movie',
+    'tv': 'series', 'serie': 'series', 'series': 'series', 'show': 'series',
+    'ona': 'series', 'tv short': 'series', 'special': 'series',
+    'song': 'song', 'track': 'song', 'music': 'song', 'podcast_episode': 'song',
+    'album': 'album',
+    'playlist': 'playlist',
+    'podcast': 'podcast',
+    'book': 'book', 'ebook': 'book', 'audiobook': 'book',
+    'live': 'live',
+}
+_DIRECT_KINDS = {'movie', 'song', 'book'}
+_FILTER_GROUPS = {'album': 'song', 'playlist': 'song', 'podcast': 'song'}
+_update_check_cache: dict = {}
+_UPDATE_CHECK_TTL = 3600
+__all__ = ['_recent_webhooks', '_recent_webhooks_lock', '_WEBHOOK_DEDUP_WINDOW', '_GLOBAL_SEARCH_TIMEOUT', '_is_recent_webhook', '_mark_native_webhook_seen', '_MEDIA_KINDS', '_DIRECT_KINDS', '_FILTER_GROUPS', '_is_anime_source', '_media_item_to_display_dict', '_accepts_audio_format', '_to_bool', '_resolve_global_sites', '_run_global_search', '_log_gui_equivalent_command', '_run_download_in_thread', '_strm_problem', '_handle_series_download', '_tag_anime_entries', '_update_single_item', '_conf_dir', '_update_check_cache', '_UPDATE_CHECK_TTL']
 
 
 def _mark_task_failed(download_id: str, title: str, site: str, media_type: str, error: str) -> None:
@@ -74,7 +99,7 @@ def _mark_task_failed(download_id: str, title: str, site: str, media_type: str, 
         if not already_in_history:
             download_tracker.complete_download(download_id, success=False, error=error)
     except Exception as tracker_err:
-        logger.exception("[_task] Failed to update download tracker: %s", tracker_err)
+        logger.exception(f"[_task] Failed to update download tracker: {tracker_err}")
 
 
 def _is_recent_webhook(tmdb_id, source=None, window_seconds=None, touch=True):
@@ -102,19 +127,6 @@ def _mark_native_webhook_seen(tmdb_id, source: str):
     if not tmdb_id:
         return
     _is_recent_webhook(tmdb_id, source=source, window_seconds=_WEBHOOK_DEDUP_WINDOW, touch=True)
-
-
-_MEDIA_KINDS = {
-    'film': 'movie', 'movie': 'movie', 'ova': 'movie',
-    'tv': 'series', 'serie': 'series', 'series': 'series', 'show': 'series',
-    'ona': 'series', 'tv short': 'series', 'special': 'series',
-    'song': 'song', 'track': 'song', 'music': 'song',
-    'album': 'album',
-    'book': 'book', 'ebook': 'book', 'audiobook': 'book',
-    'live': 'live',
-}
-_DIRECT_KINDS = {'movie', 'song', 'book'}
-_FILTER_GROUPS = {'album': 'song'}
 
 
 def _known_series_tmdb_id(raw: Any) -> int | None:
@@ -194,8 +206,8 @@ def _resolve_global_sites(site_token: str) -> list[str] | None:
     return None
 
 
-def _run_global_search(query: str, sites: list[str]):
-    """Search `query` across many sites in parallel."""
+def _run_global_search(query: str, sites: list[str], group_anime: bool = False):
+    """Search `query` across many sites in parallel; `group_anime` merges the titles of one anime show (GUI only)."""
     results: list[dict[str, Any]] = []
     failed: list[str] = []
     if not sites:
@@ -203,7 +215,10 @@ def _run_global_search(query: str, sites: list[str]):
 
     def _one(site: str):
         api = get_api(site)
-        items = [_media_item_to_display_dict(item, site) for item in api.search(query)]
+        found = api.search(query)
+        if group_anime:
+            found = api.group_search_results(found)
+        items = [_media_item_to_display_dict(item, site) for item in found]
         return items, getattr(api, "search_warnings", [])
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(len(sites), 8))
@@ -240,15 +255,44 @@ def _log_gui_equivalent_command(site: str, item_payload: dict[str, Any], season:
         pass
 
 
+def _strm_options(site: str, item_payload: dict[str, Any], season: str | None, quality: str | None, audio_filter: str | None) -> dict[str, Any]:
+    """Run options that add the title to Jellyfin as a ``.strm`` instead of downloading it (see ``VibraVid.restream``)."""
+    source = {"site": site, "payload": item_payload, "season": season, "quality": quality, "audio_filter": audio_filter}
+    return {"strm": source, "exact_episode": True}
+
+
+def _strm_problem(item_payload: dict[str, Any]) -> str | None:
+    """Why this title cannot be added to Jellyfin, or None."""
+    kind = _MEDIA_KINDS.get(str(item_payload.get("type") or "").strip().lower(), "movie" if item_payload.get("is_movie") else "series")
+    if kind not in ("movie", "series"):
+        return "Only films and series can be added to Jellyfin."
+    problem = setup_problem()
+    host = urlsplit(base_url()).hostname
+    if not problem and not validate_host(host, settings.ALLOWED_HOSTS):
+        problem = f"VibraVid refuses requests for {host}: add it to the ALLOWED_HOSTS variable and restart."
+    return problem
+
+
+def _record_skipped(outcome: DownloadOutcome, download_id: str, title: str, site: str, media_type: str) -> None:
+    """One history entry for the files this job did not need to download, however many episodes they are."""
+    for reason, paths in outcome.skipped_by_reason().items():
+        single = len(paths) == 1
+        text = f"{len(paths)} files already exist" if reason == FILE_EXISTS and not single else reason
+        download_tracker.record_skipped(download_id, title, site, media_type, text, path=paths[0] if single else None)
+
+
 def _run_download_in_thread(
     site: str, item_payload: dict[str, Any], season: str = None, episodes: str = None,
     media_type: str = "Film", output_path: str = None, audio_format: str = None,
     poster: str = None, _submit: bool = True, _metadata: list | None = None,
     _batch_id: str | None = None, quality: str | None = None,
     manual_tracks: bool = False, audio_language: str | None = None,
-    strict_audio: bool = False,
+    strict_audio: bool = False, strm: bool = False, tell_skipped: bool = True,
 ) -> concurrent.futures.Future | Callable[[], bool]:
-    """Register a job, then submit it or return its worker for a sequential batch."""
+    """Register a job, then submit it or return its worker for a sequential batch.
+
+    ``tell_skipped=False`` is for the automatic checks (Watchlist, Sonarr/Radarr): they find the same file again at every round.
+    """
     from VibraVid.core.utils.quality import normalize_quality
     quality = normalize_quality(quality) or None
     audio_language = audio_language or item_payload.get("_audio_language")
@@ -260,7 +304,7 @@ def _run_download_in_thread(
     audio_filter = audio_filter_for_selection(audio_language)
     
     if quality and not get_api(site).supports_quality_discovery:
-        logger.warning("%s cannot honor a chosen quality; ignoring %s", site, quality)
+        logger.warning(f"{site} cannot honor a chosen quality; ignoring {quality}")
         quality = None
     
     name = item_payload.get('name', 'Unknown')
@@ -273,6 +317,12 @@ def _run_download_in_thread(
 
     poster = poster or item_payload.get('poster')
     download_id = f"{site}_{uuid.uuid4().hex}"
+    run_plan = RunPlan.from_mapping({
+        "audio_filter": audio_filter,
+        "video_quality": None if manual_tracks else quality,
+        "manual_tracks": bool(manual_tracks),
+        **(_strm_options(site, item_payload, season, quality, audio_filter) if strm else {}),
+    })
     planned_episodes = None
     if season and str(season).isdigit() and episodes:
         try:
@@ -304,7 +354,7 @@ def _run_download_in_thread(
                 if audio_language and planned_episodes:
                     episodes = ",".join(map(str, planned_episodes))
         except Exception:
-            logger.warning("Could not expand queued episodes for %s", title, exc_info=True)
+            logger.warning(f"Could not expand queued episodes for {title}", exc_info=True)
     stop_scope = "download"
     if str(media_type).lower() in {"serie", "tv", "series", "anime"}:
         stop_scope = "episode" if str(episodes or "").strip().isdigit() else "season"
@@ -321,6 +371,7 @@ def _run_download_in_thread(
             return False
         _acquire_download_slot()
         slot_held = True
+        plan_scope = contextlib.ExitStack()
 
         def _release_slot_for_manual_choice():
             nonlocal slot_held
@@ -341,9 +392,14 @@ def _run_download_in_thread(
                 return False
 
             # Set context for downloaders in this thread
-            context_tracker.audio_filter = audio_filter
-            context_tracker.video_quality = None if manual_tracks else quality
-            context_tracker.manual_tracks = bool(manual_tracks)
+            plan_scope.enter_context(run_plan.check().apply())
+            outcome = plan_scope.enter_context(collect_outcome())
+
+            # A service that pairs a TV device mid-download (e.g. an expired Prime Video token) shows its code on the Downloads page
+            plan_scope.enter_context(bind_pair_sink(BrokerSink(
+                download_id, title, is_cancelled=lambda: _is_scheduled_cancelled(download_id) or download_tracker.is_stopped(download_id),
+            )))
+            
             context_tracker.defer_manual_tracks = False
             context_tracker.manual_track_on_wait = _release_slot_for_manual_choice if manual_tracks else None
             context_tracker.manual_track_on_confirm = _acquire_slot_after_manual_choice if manual_tracks else None
@@ -375,8 +431,9 @@ def _run_download_in_thread(
             if output_path:
                 context_tracker.output_path = output_path
 
-            _log_gui_equivalent_command(site, item_payload, season, episodes)
-            logger.debug("[_task] Calling api.start_download with: season=%s, episodes=%s, output_path=%s, audio_format=%s", season, episodes, output_path, audio_format,)
+            if not strm:  # the CLI has no equivalent of "Add to Jellyfin"
+                _log_gui_equivalent_command(site, item_payload, season, episodes)
+            logger.debug(f"[_task] Calling api.start_download with: season={season}, episodes={episodes}, output_path={output_path}, audio_format={audio_format}")
             if audio_format and _accepts_audio_format(api.start_download):
                 provider_result = api.start_download(
                     media_item,
@@ -410,21 +467,24 @@ def _run_download_in_thread(
             # A provider returning without an error is not proof of a download.
             # Local files are handled by the watchlist before scheduling a job.
             completed = bool(final_state and final_state.get("status") == "completed")
+            if tell_skipped:
+                _record_skipped(outcome, download_id, title, site, media_type)
+                if final_state is None and not outcome.skipped:  # e.g. the season has no episodes: the service only prints it
+                    _mark_task_failed(download_id, title, site, media_type, outcome.failures[-1] if outcome.failures else NOTHING_DOWNLOADED)
             if completed:
                 forget(name)
                 return True
             return False
         except Exception as e:
             error_msg = str(e) or "Unknown error"
-            logger.exception("[_task] Download task failed: %s", error_msg)
+            logger.exception(f"[_task] Download task failed: {error_msg}")
             _mark_task_failed(download_id, title, site, media_type, error_msg)
             raise
         finally:
             _remove_scheduled_download(download_id)
             download_tracker.clear_stop_request(download_id)
-            context_tracker.video_quality = None
-            context_tracker.audio_filter = None
-            context_tracker.manual_tracks = False
+            download_tracker.discard(download_id)  # normally closed already: this only drops an entry nobody closed
+            plan_scope.close()  # restores audio_filter / video_quality / manual_tracks
             context_tracker.defer_manual_tracks = False
             context_tracker.manual_track_on_wait = None
             context_tracker.manual_track_on_confirm = None
@@ -476,6 +536,13 @@ def _handle_series_download(request: HttpRequest) -> HttpResponse:
     except (ValueError, TypeError):
         messages.error(request, "Error parsing the data.")
         return redirect("search_home")
+
+    if request.POST.get("strm") == "on":
+        problem = _strm_problem(item_payload)
+        if problem:
+            messages.error(request, problem)
+            return redirect("search_home")
+        track_options["strm"] = True
 
     media_type = (item_payload.get("type") or "tv").lower()
 
@@ -543,7 +610,7 @@ def _handle_series_download(request: HttpRequest) -> HttpResponse:
             return redirect("search_home")
 
         episode_param = selected_episodes.strip() if selected_episodes else None
-        logger.debug("episode_param after strip: '%s'", episode_param)
+        logger.debug(f"episode_param after strip: '{episode_param}'")
 
         if not episode_param:
             logger.error("episode_param is empty/None!")
@@ -552,7 +619,7 @@ def _handle_series_download(request: HttpRequest) -> HttpResponse:
             url = reverse('series_detail') + f"?source_alias={source_alias}&item_payload={item_payload_raw}"
             return redirect(url)
 
-        logger.debug("Proceeding with episodes: %s", episode_param)
+        logger.debug(f"Proceeding with episodes: {episode_param}")
         _run_download_in_thread(
             site=source_alias,
             item_payload=item_payload,
@@ -560,7 +627,7 @@ def _handle_series_download(request: HttpRequest) -> HttpResponse:
             episodes=episode_param,
             media_type=media_type, quality=quality, **track_options,
         )
-        logger.debug("Download thread started for S%s E%s", season_number, episode_param)
+        logger.debug(f"Download thread started for S{season_number} E{episode_param}")
 
         return redirect("download_dashboard")
 
@@ -631,14 +698,9 @@ def _update_single_item(item: WatchlistItem) -> bool:
                                  "has_new_episodes", "last_checked_at"])
         return changed
     except Exception as e:
-        logger.exception("Error updating %s: %s", item.name, e)
+        logger.exception(f"Error updating {item.name}: {e}")
         return False
 
 
 def _conf_dir() -> str:
     return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), "Conf")
-
-
-_update_check_cache: dict = {}
-_UPDATE_CHECK_TTL = 3600
-__all__ = ['_recent_webhooks', '_recent_webhooks_lock', '_WEBHOOK_DEDUP_WINDOW', '_GLOBAL_SEARCH_TIMEOUT', '_is_recent_webhook', '_mark_native_webhook_seen', '_MEDIA_KINDS', '_DIRECT_KINDS', '_FILTER_GROUPS', '_is_anime_source', '_media_item_to_display_dict', '_accepts_audio_format', '_to_bool', '_resolve_global_sites', '_run_global_search', '_log_gui_equivalent_command', '_run_download_in_thread', '_handle_series_download', '_tag_anime_entries', '_update_single_item', '_conf_dir', '_update_check_cache', '_UPDATE_CHECK_TTL']

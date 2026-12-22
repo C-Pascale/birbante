@@ -23,10 +23,12 @@ from textual.screen import Screen
 from textual.timer import Timer
 
 from VibraVid.core.ui.tracker import download_tracker
+from VibraVid.tui import bridge
 from VibraVid.tui.screens.downloads import DownloadsScreen
 from VibraVid.tui.screens.help import HelpScreen
 from VibraVid.tui.screens.history import HistoryScreen
 from VibraVid.tui.screens.home import HomeScreen
+from VibraVid.tui.screens.pair_modal import PairCodeModal, ServiceLoginModal
 from VibraVid.tui.screens.placeholder import PlaceholderScreen
 from VibraVid.tui.screens.queue import QueueScreen
 from VibraVid.tui.screens.settings import SettingsScreen
@@ -87,10 +89,27 @@ class VibraVidApp(App):
         self.search_snapshot: object | None = None
 
     def on_mount(self) -> None:
+        bridge.reinstall_stdio_proxy()
         self.push_screen(HomeScreen())
         self._header_timer = self.set_interval(1.0, self._update_header_status)
         self._asked_tokens: set[str] = set()
+        self._shown_pairs: set[str] = set()
         self._track_timer = self.set_interval(0.5, self._poll_track_requests)
+        self._pair_timer = self.set_interval(0.5, self._poll_pair_codes)
+
+    def _poll_pair_codes(self) -> None:
+        """Show the TV pair code a search or download is waiting on (CodePairing via pair_code_broker)."""
+        from VibraVid.core.ui.pair_codes import pair_code_broker
+
+        if isinstance(self.screen, (PairCodeModal, ServiceLoginModal)):
+            return
+        for info in pair_code_broker.list_pending():
+            shown = f"{info.get('key')}|{info.get('code')}"
+            if shown in self._shown_pairs:
+                continue
+            self._shown_pairs.add(shown)
+            self.push_screen(PairCodeModal(info))
+            return
 
     def _poll_track_requests(self) -> None:
         """Open the track picker for a download waiting on one (auto_select = false)."""
@@ -183,6 +202,9 @@ class VibraVidApp(App):
         """ESC goes one level back, never kills the process."""
         if isinstance(self.screen, HomeScreen):
             return
+        if isinstance(self.screen, (PairCodeModal, ServiceLoginModal)):  # also stop the pairing / login behind it
+            self.screen.action_cancel()
+            return
         if len(self.screen_stack) > 1:
             self.pop_screen()
 
@@ -224,8 +246,6 @@ class VibraVidApp(App):
 
 
 def main() -> None:
-    from VibraVid.tui import bridge
-
     bridge.install_stdio_proxy()
     try:
         bridge.list_sites()

@@ -30,6 +30,8 @@ urlpatterns = [
     path("api/kill-and-clear-queue/", views.kill_and_clear_queue, name="kill_and_clear_queue"),
     path("api/stop-all-downloads/", views.stop_all_downloads, name="stop_all_downloads"),
     path("api/clear-history/", views.clear_download_history, name="clear_download_history"),
+    path("api/notifications/", views.download_notifications, name="download_notifications"),
+    path("api/notifications/seen/", views.download_notifications_seen, name="download_notifications_seen"),
 
     # Watchlist
     path("watchlist/", views.cinema_watchlist, name="watchlist"),
@@ -51,6 +53,18 @@ urlpatterns = [
     path("api/remove-service/", views.remove_service_view, name="remove_service"),
     path("api/registry-status/", views.registry_status, name="registry_status"),
     path("api/site-cli-options/", views.site_cli_options_schema, name="site_cli_options_schema"),
+    path("api/service-login/", views.service_login_start, name="service_login_start"),
+    path("api/service-login/<str:job_id>/", views.service_login_poll, name="service_login_poll"),
+    path("api/service-login/<str:job_id>/answer/", views.service_login_answer, name="service_login_answer"),
+    path("api/service-logout/", views.service_logout, name="service_logout"),
+
+    # Titles played by Jellyfin through their .strm file ([RESTREAM])
+    path("stream/<slug:item_id>/play.m3u8", views.stream_master, name="stream_master"),
+    path("stream/<slug:item_id>/play.mp4", views.stream_file, name="stream_file"),
+    path("stream/<slug:item_id>/<slug:track>.m3u8", views.stream_playlist, name="stream_playlist"),
+    path("stream/<slug:item_id>/<slug:track>/init.mp4", views.stream_init, name="stream_init"),
+    path("stream/<slug:item_id>/<slug:track>/key<int:index>.bin", views.stream_key, name="stream_key"),
+    path("stream/<slug:item_id>/<slug:track>/<int:index>.<slug:extension>", views.stream_segment, name="stream_segment"),
 
     # Logs
     path("logs/", views.cinema_logs, name="logs_page"),
@@ -96,4 +110,14 @@ urlpatterns = [
     path("api/remote/session/<str:session_id>/keys/", api_remote.remote_keys, name="remote_keys"),
     path("api/remote/session/<str:session_id>/refresh/", api_remote.remote_refresh, name="remote_refresh"),
     path("api/remote/session/<str:session_id>/", api_remote.remote_close, name="remote_close"),
+
+    # Temi GUI
+    path("theme.css", views.theme_css, name="theme_css"),
+    path("theme-assets/<str:theme_id>/<path:path>", views.theme_asset, name="theme_asset"),
+    path("api/themes/", views.theme_list, name="theme_list"),
+    path("api/themes/activate/", views.theme_activate, name="theme_activate"),
+    path("api/themes/delete/", views.theme_delete, name="theme_delete"),
+    path("api/themes/upload/", views.theme_upload, name="theme_upload"),
+    path("api/themes/install/", views.theme_install, name="theme_install"),
+    path("api/themes/starter/", views.theme_starter, name="theme_starter"),
 ]

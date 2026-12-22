@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Prompt
 
 from VibraVid.cli.command.download import handle_direct_download, handle_import
@@ -20,12 +21,22 @@ from VibraVid.cli.command.limits import add_limit_arguments, apply_limits
 from VibraVid.cli.command.queue import add_queue_arguments, handle_queue_dispatch
 from VibraVid.cli.site_menu import SiteMenu
 from VibraVid.core.downloader.util._export import get_written_exports
-from VibraVid.core.ui.bar_manager import DownloadBarManager
+from VibraVid.core.run_plan import (  # noqa: F401 (normalize_lang_list: kept importable from here)
+    OPTIONS,
+    RunPlan,
+    RunPlanError,
+    normalize_lang_list,
+)
 from VibraVid.core.ui.tracker import context_tracker
 from VibraVid.services._base import load_search_functions
-from VibraVid.services._base.site_extra_args import resolve_persisted_site_options
+from VibraVid.services._base.site_extra_args import (
+    SiteLoginError,
+    resolve_persisted_site_options,
+    run_site_login,
+    run_site_logout,
+)
 from VibraVid.services._base.site_loader import site_codes
-from VibraVid.setup import CLI_ORIGIN, parse_cdm_cli, validate_cdm_settings
+from VibraVid.setup import CLI_ORIGIN, validate_cdm_settings
 from VibraVid.setup.binary_paths import binary_paths
 from VibraVid.setup.system import (
     _initialize_paths,
@@ -56,11 +67,9 @@ msg = Prompt()
 logger = logging.getLogger(__name__)
 
 COLOR_MAP = {"anime": "red", "serie": "dark_orange", "song": "grey35", "live": "magenta", "tor": "yellow"}
-CATEGORY_ALIASES = {"film_serie": "serie"}  # services declaring Film_Serie are listed under Serie
+CATEGORY_ALIASES = {"film_serie": "serie", "podcast": "song"}  # services declaring Film_Serie -> Serie, Podcast -> Song
 CATEGORY_LABELS = {"serie": "Serie/Film"}
 
-CLOSE_CONSOLE = config_manager.config.get_bool("DEFAULT", "close_console")
-PERSISTENT_ARGS = {"use_proxy", "proxy_scope", "extension", "close_console"}
 _VERSION_FLAGS = {
     "FFmpeg": ["-version"],
     "FFprobe": ["-version"],
@@ -178,9 +187,10 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     # ── Track selection
     track_group = parser.add_argument_group("Track selection")
     track_group.add_argument("-sv", "--video", type=str, metavar="SPEC", help='Video track filter (e.g. "best", "1080p", "r=1080:c=hvc1:f=best")')
-    track_group.add_argument("-sa", "--audio", "--audio-langs", dest="audio", type=str, metavar="SPEC", help='Audio track filter (e.g. "ita|it", "l=ita:c=aac:f=best")')
-    track_group.add_argument("-ss", "--subtitle", "--sub-langs", dest="subtitle", type=str, metavar="SPEC", help='Subtitle track filter (e.g. "ita|eng"); also the subtitle languages for --yt-dlp')
+    track_group.add_argument("-sa", "--audio", "--audio-langs", dest="audio", type=str, metavar="SPEC", help='Audio track filter (e.g. "ita|it", "l=ita:c=aac:f=best", "ita|eng,AAC;ger,EAC3" for a codec per group; "ad" / "normal" for the audio descriptions / the main audio of every language, "ita_ad" / "ita_normal" for one)')
+    track_group.add_argument("-ss", "--subtitle", "--sub-langs", dest="subtitle", type=str, metavar="SPEC", help='Subtitle track filter (e.g. "ita|eng"; "forced", "sdh", "cc" or "normal" for that kind in every language; "ita_forced", "ita_normal" for one language); also the subtitle languages for --yt-dlp')
     track_group.add_argument("--skip-no-match", dest="skip_no_match", action="store_true", help="Skip the whole download if -sv/-sa/-ss matches no track, instead of falling back to the best available one")
+    track_group.add_argument("--extra-video", dest="extra_video", type=str, metavar="QUALITIES", help='Also save the title at these qualities, each in its own file with the same audio, subtitles and chapters: their video is downloaded together with the other tracks (e.g. "1080p", "1080p,720p")')
 
     # ── Download options
     dl_opts = parser.add_argument_group("Download options")
@@ -188,10 +198,12 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     dl_opts.add_argument("--use_proxy", action="store_const", const=True, default=None, help="Route requests through configured proxy")
     dl_opts.add_argument("--use-curl-cffi", dest="use_curl_cffi", action="store_const", const=True, default=None, help="Download segments via curl_cffi (browser TLS impersonation) instead of Velora — for sites where individual segments are Cloudflare-protected")
     dl_opts.add_argument( "--proxy-scope", dest="proxy_scope", type=str, choices=["scrap", "down", "scrap+down"], metavar="scrap|down|scrap+down", help="Where to apply the proxy: scraping only, downloads only, or both")
+    dl_opts.add_argument("--vpn", dest="vpn", metavar="NODE", default=None, help="Route this run through a VPN node of [VPN] provider (e.g. v2rayN): a country (IT, US, Japan), part of a node name, several with commas (JP,US), 'active' (the node selected in the VPN app) or 'off'. See --vpn-list")
     dl_opts.add_argument("--close-console", dest="close_console", type=str, choices=["true", "false"],metavar="true|false", help="Exit after last download (overrides config)")
     dl_opts.add_argument("--no-vault-cache", dest="bypass_vault_cache", action="store_const", const=True, default=None, help="Bypass DRM key vault cache; force a fresh CDM license request every run (for dynamic/time-sensitive tokens)")
     dl_opts.add_argument("--cdm", dest="cdm", action="append", metavar="CDM", default=None, help="CDM for this run, overriding login.toml and config.toml: a .wvd/.prd file name, 'search', or a remote CDM id. Repeatable (one per DRM system); JSON accepted for quality rules")
     dl_opts.add_argument("--user-profile", dest="user_profile", metavar="N|NAME", default=None, help="Account profile for this run, overriding 'profile' in login.toml: its number in the service's profile list (1, 2, ...) or its name. Only for services that support profile selection")
+    dl_opts.add_argument("--delay", dest="delay", type=int, metavar="SECONDS", default=None, help="Seconds to wait after each movie/episode (same as DOWNLOAD.delay_after_download in config.toml, for this run only; 0 = no wait)")
     dl_opts.add_argument("--http-version", dest="http_version", choices=["1.1", "2", "3"], default=None, help="HTTP version Velora uses for segment downloads (default: 1.1 — safest for ~99%% of CDNs). Use 2 for CDNs with aggressive anti-bot fingerprinting that block HTTP/1.1-only ALPN (e.g. phncdn/Pornhub)")
     dl_opts.add_argument("--max-speed", dest="max_speed_mbps", type=float, metavar="MB/s", default=None, help="Cap the segment download rate in MB/s (0 = unlimited). Applies to each stream (video/audio) separately. Useful for CDNs that throttle clients exceeding a speed threshold")
     dl_opts.add_argument("--no-decrypt", dest="skip_decrypt", action="store_true", help="Debug switch: don't decrypt at all (neither in-flight per-segment nor the post-download pass)")
@@ -211,6 +223,7 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     dl_opts.add_argument("--skip-download", dest="skip_download", action="store_true", help="Skip the download for this run (same as DOWNLOAD.skip_download = true in config.toml, without editing it)")
     dl_opts.add_argument("--export", dest="export_file", nargs="?", const="", default=None, metavar="FILE", help="Resolve tracks and keys but don't download: write them to a JSON file (default: .cache/export/<site>_<type>_<title>.json) to download later with --import. Works with MP4/HLS/DASH/ISM. The file holds the keys")
     dl_opts.add_argument("--export-minimal", dest="export_minimal", action="store_true", help="With --export: leave every link (manifest, mp4 and per-track) and the track list out of the file. The file can then no longer be used with --import")
+    dl_opts.add_argument("--export-keys", dest="export_keys", nargs="?", const="", default=None, metavar="FILE", help="Resolve the keys but don't download: write only {\"kid\": \"key\"} to a JSON file (default: .cache/export/<site>_<type>_<title>_keys.json). Can be used together with --export")
 
     # ── Remote server
     remote_group = parser.add_argument_group("Remote server")
@@ -264,10 +277,13 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     util_group.add_argument("--check-update", action="store_true", help="Check GitHub Releases for a newer version and exit (no download)")
     util_group.add_argument("--binary-update", dest="binary_update", action="store_true", help="Check all managed binaries, including yt-dlp and Deno, against AstraeLabs/Binary")
     util_group.add_argument("--dep", action="store_true", help="Show dependency paths (config, services, binaries)")
+    util_group.add_argument("--vpn-list", dest="vpn_list", action="store_true", help="List the nodes of the [VPN] provider grouped by country (the values --vpn takes), then exit")
     util_group.add_argument("--vault-import", dest="vault_import", metavar="PATH", help="Send the keys of a local vault .db (or every vault.db in a folder, e.g. .cache/services) to the server of [DRM.vault.default], then exit. The server skips keys it already has. The service is the folder name under .cache/services/, else --meta-site, else 'generic'")
     util_group.add_argument("--vault-import-all", dest="vault_import_all", action="store_true", help="With --vault-import: send the keys already imported again too")
     util_group.add_argument("--vault-import-dry-run", dest="vault_import_dry_run", action="store_true", help="With --vault-import: only count the keys to send")
     util_group.add_argument("--clear", dest="clear", action="store_true", help="Delete the cached login/session tokens of the service selected with -i before running (use after changing account/cookies). Requires -i; never touches other services.")
+    util_group.add_argument("--login", dest="login", nargs="?", const="", default=None, metavar="TYPE", help="Log in to the service selected with -i now (TV code pairing, or what the service asks for), like 'Log in / pair device' in the GUI/TUI, then exit. TYPE only for a service with several logins (e.g. tv or phone)")
+    util_group.add_argument("--logout", dest="logout", action="store_true", help="Forget the saved login of the service selected with -i (its cached sessions), then exit; credentials typed in login.toml stay. With --login: log in again from scratch")
     util_group.add_argument("--version", action="version", version=f"{__title__} {__version__}")
 
     # ── Queue
@@ -306,52 +322,34 @@ def setup_argument_parser(search_functions, site_module=None, extra_site_modules
     return parser, site_option_dests
 
 
-def normalize_lang_list(spec: str) -> str:
-    """Accept comma-separated plain language lists ("it,en") as the "it|en" the track filters expect."""
-    return spec if any(c in spec for c in "=:") else "|".join(t for t in re.split(r"[,|\s]+", spec) if t)
+def apply_config_updates(args) -> RunPlan:
+    """Check and apply this run's download options (-sv/-sa/-ss, --extension, --cdm, ...): for this run only, config.toml is never written."""
+    plan = RunPlan.from_args(args).check()
+    plan.apply_for_process()
+    return plan
 
 
-def apply_config_updates(args):
-    """Apply command line arguments to configuration."""
-    arg_mappings = {
-        "video": "DOWNLOAD.select_video",
-        "audio": "DOWNLOAD.select_audio",
-        "subtitle": "DOWNLOAD.select_subtitle",
-        "use_proxy": "REQUESTS.use_proxy",
-        "use_curl_cffi": "DOWNLOAD.use_curl_cffi_segments",
-        "max_speed_mbps": "DOWNLOAD.max_speed_mbps",
-        "write_sidecars": "DOWNLOAD.write_sidecars",
-        "metadata_provider": "DEFAULT.metadata_provider",
-        "proxy_scope": "REQUESTS.proxy_scope",
-        "extension": "PROCESS.extension",
-        "close_console": "DEFAULT.close_console",
-    }
+def _apply_config_options_early(argv) -> None:
+    """Apply the options that stand for a config.toml value (--extension, -sa, ...) before the `-i` service is loaded.
 
-    persistent_updates = {}
-    session_updates = {}
+    A service has to be loaded to know its own options, so before the real parser exists; and it reads settings such as the extension once, at import.
+    Whatever this pass cannot read is left to the real parser, which applies (and reports) everything again.
+    """
+    early = [option.dest for option in OPTIONS if option.config and option.dest != "vpn"]  # checking a VPN node reads the whole node list, and no service needs it to load
+    parser, _ = setup_argument_parser({})
+    parser.allow_abbrev = False  # an option of the service may be the beginning of a generic one
 
-    for arg_name, config_key in arg_mappings.items():
-        val = getattr(args, arg_name, None)
-        if val is None:
-            continue
+    def refuse(message):
+        raise ValueError(message)
 
-        if arg_name == "close_console" and isinstance(val, str):
-            val = val.lower() == "true"
-
-        if arg_name in ("audio", "subtitle"):
-            val = normalize_lang_list(val)
-
-        if arg_name in PERSISTENT_ARGS:
-            persistent_updates[config_key] = val
-        else:
-            session_updates[config_key] = val
-
-    for key, value in {**persistent_updates, **session_updates}.items():
-        section, option = key.split(".")
-        config_manager.config.set_key(section, option, value)
-
-    if persistent_updates:
-        config_manager.save_config()
+    parser.error = refuse
+    try:
+        args, _ = parser.parse_known_args(argv)
+        plan = RunPlan.from_args(argparse.Namespace(**{dest: getattr(args, dest, None) for dest in early}))
+        if not plan.problems():
+            plan.apply_config_for_process()
+    except ValueError as exc:
+        logger.debug(f"Options not applied before loading the service: {exc}")
 
 
 def _apply_interactive_site_options(selected_module_name, site_module_name):
@@ -405,10 +403,44 @@ def build_function_mappings(search_functions):
 
 
 def clear_args_error(args):
-    """Error message when --clear is used without -i (it never acts globally), else None."""
+    """Error message when --clear, --login or --logout is used without -i (they never act globally), else None."""
     if getattr(args, "clear", False) and not getattr(args, "site", None):
         return "--clear requires -i <service>: it only clears the cache of the selected service."
+    if (getattr(args, "login", None) is not None or getattr(args, "logout", False)) and not getattr(args, "site", None):
+        return "--login / --logout require -i <service>: they only act on the selected service."
     return None
+
+
+def handle_service_login(args, site_name: str | None) -> bool | None:
+    """--logout then --login on the service of -i; None when neither was asked."""
+    login_kind = getattr(args, "login", None)
+    logout = getattr(args, "logout", False)
+    ok = True
+    if login_kind is None and not logout:
+        return None
+    if not site_name:
+        console.print(f"[red]Unknown site: '{args.site}'.")
+        return False
+
+    context_tracker.site_name = site_name
+    try:
+        if logout:
+            ok = run_site_logout(site_name)
+        if ok and login_kind is not None:
+            ok = run_site_login(site_name, login_kind or None)
+    except SiteLoginError as exc:
+        console.print(f"[red]{escape(str(exc))}")
+        return False
+    except (KeyboardInterrupt, EOFError):
+        console.print("[yellow]Login cancelled")
+        return False
+    except Exception as exc:
+        logger.debug(f"--login/--logout failed for {site_name}", exc_info=True)
+        console.print(f"[red]{site_name}: {escape(str(exc))}")
+        return False
+
+    console.print(f"[green]{site_name}: {'logged in' if login_kind is not None else 'logged out'}" if ok else f"[red]{site_name}: login failed")
+    return ok
 
 
 def _resolve_item_index(media_list, index: int, title: str | None, year: int | None) -> int:
@@ -629,21 +661,13 @@ def show_dependencies(search_functions):
         console.print(f"  {status} [yellow]{device_name}:[/] [white]{path_display}[/]")
 
 
-def _check_cdm_settings(args) -> None:
-    """Apply ``--cdm`` and report broken ``cdm`` settings now, instead of when the keys are first needed (a bad ``--cdm`` stops the run)."""
-    try:
-        context_tracker.cdm_override = parse_cdm_cli(getattr(args, "cdm", None))
-    except ValueError as exc:
-        console.print(f"[red]{exc}")
-        sys.exit(1)
-
-    problems = validate_cdm_settings(context_tracker.cdm_override)
-    cli_problems = [p for p in problems if f"in {CLI_ORIGIN}" in p]
-    for problem in problems:
+def _report_cdm_settings() -> None:
+    """Warn now about broken ``cdm`` settings in login.toml / config.toml, instead of when the keys are first needed (a bad ``--cdm`` already stopped the run in the RunPlan check)."""
+    for problem in validate_cdm_settings(context_tracker.cdm_override):
+        if f"in {CLI_ORIGIN}" in problem:
+            continue
         logger.warning(problem)
-        console.print(f"[{'red' if problem in cli_problems else 'yellow'}]{problem}")
-    if cli_problems:
-        sys.exit(1)
+        console.print(f"[yellow]{problem}")
 
 
 def main():
@@ -652,6 +676,8 @@ def main():
         search_functions = load_search_functions()
         prescanned_site = _prescan_site_arg(argv)
         help_requested = _has_help_flag(argv)
+        if prescanned_site and not help_requested:
+            _apply_config_options_early(argv)
         site_module = _resolve_site_module(prescanned_site, search_functions) if prescanned_site else None
 
         # `-i X --help`: show ONLY that site's own options, skip the generic dump entirely.
@@ -691,6 +717,11 @@ def main():
             else:
                 _show_update_notice(info)
             return
+
+        if getattr(args, "vpn_list", False):
+            from VibraVid.vpn import print_nodes
+
+            sys.exit(0 if print_nodes() else 1)
 
         # A service's own account check (e.g. -i dazn --check email:password): defined by the site module itself, run and exit before
         # anything else needs to start (ffmpeg checks, auto-update, interactive menu).
@@ -781,26 +812,18 @@ def main():
                 console.print(f"[{style}]{tool}: {result.get('message')}")
             return
 
-        apply_config_updates(args)
+        # This run's download options, checked all at once and applied for this run only (never saved)
+        try:
+            apply_config_updates(args)
+        except RunPlanError as exc:
+            for line in exc.errors:
+                console.print(f"[red]{line}")
+            logger.error(f"Invalid options: {exc}")
+            sys.exit(1)
 
         # Propagate CLI download limits to the service flow
         apply_limits(args)
-        context_tracker.bypass_vault_cache = getattr(args, "bypass_vault_cache", None)
-        _check_cdm_settings(args)
-        context_tracker.http_version = getattr(args, "http_version", None)
-        DownloadBarManager.configure(getattr(args, "progress_mode", None), getattr(args, "progress_interval", None))
-        context_tracker.skip_decrypt = bool(getattr(args, "skip_decrypt", False))
-        context_tracker.no_livemux = bool(getattr(args, "no_livemux", False))
-        context_tracker.force_livemux = bool(getattr(args, "force_livemux", False))
-        context_tracker.no_live_decrypt = bool(getattr(args, "no_live_decrypt", False))
-        context_tracker.no_concurrent = bool(getattr(args, "no_concurrent", False))
-        context_tracker.skip_no_match = bool(getattr(args, "skip_no_match", False))
-        context_tracker.log_engine_output = getattr(args, "log_decryptor_output", None)
-        context_tracker.anonymize_keys = bool(getattr(args, "abc", False))
-        context_tracker.resolve_only = bool(getattr(args, "resolve_only", False))
-        context_tracker.skip_download = bool(getattr(args, "skip_download", False))
-        context_tracker.export_file = getattr(args, "export_file", None)
-        context_tracker.export_minimal = bool(getattr(args, "export_minimal", False))
+        _report_cdm_settings()
         site_module_name = site_module.__name__.rsplit(".", 1)[-1] if site_module is not None else None
         context_tracker.site_options = build_site_options(args, parser, site_option_dests, site_module_name)
 
@@ -819,6 +842,11 @@ def main():
         remote_handled, remote_ok = handle_remote_download(args)
         if remote_handled:
             sys.exit(0 if remote_ok else 1)
+
+        # ── --login / --logout of the -i service (with --server they ran there, above)
+        login_ok = handle_service_login(args, site_module_name)
+        if login_ok is not None:
+            sys.exit(0 if login_ok else 1)
 
         # If we reach this point, we're in interactive mode (either normal or with -i specified)
         close_console_flag = None

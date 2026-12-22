@@ -16,10 +16,22 @@ from telethon.errors import RPCError
 
 from docker.telegram_bot import state
 
+_MEDIA_KIND_LABELS = {
+    "movie": "Movie", "series": "Series", "song": "Song",
+    "album": "Album", "book": "Book", "live": "Live",
+}
+__all__ = [
+    '_esc', '_http_json', 'gui_post', 'gui_get', '_remember', '_load_prefs',
+    '_save_prefs', 'get_user_site', 'set_user_site', 'get_site_options',
+    '_label_for', '_site_view', 'is_allowed', 'deny', '_cb_parts',
+    '_poster_url', '_edit_or_upgrade_to_photo', '_downgrade_to_text',
+    '_remote_icon', '_fmt_bytes', '_do_scarica_search', '_start_remote_download',
+    '_episode_view', '_send_log_text',
+]
+
 
 def _esc(s) -> str:
     return html.escape(str(s if s is not None else ""), quote=False)
-
 
 
 def _http_json(method: str, path: str, payload: dict | None = None, timeout: float = 120):
@@ -42,15 +54,12 @@ def _http_json(method: str, path: str, payload: dict | None = None, timeout: flo
             raise e from None
 
 
-
 async def gui_post(path: str, payload: dict, timeout: float = 120):
     return await asyncio.to_thread(_http_json, "POST", path, payload, timeout)
 
 
-
 async def gui_get(path: str, timeout: float = 30):
     return await asyncio.to_thread(_http_json, "GET", path, None, timeout)
-
 
 
 def _remember(store: OrderedDict, value) -> str:
@@ -61,7 +70,6 @@ def _remember(store: OrderedDict, value) -> str:
     return token
 
 
-
 def _load_prefs() -> dict[str, str]:
     try:
         with state.PREFS_FILE.open(encoding="utf-8") as fh:
@@ -70,9 +78,8 @@ def _load_prefs() -> dict[str, str]:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
-        state.log.exception("prefs.json unreadable (%s), starting fresh", state.PREFS_FILE)
+        state.log.exception(f"prefs.json unreadable ({state.PREFS_FILE}), starting fresh")
         return {}
-
 
 
 def _save_prefs() -> None:
@@ -86,16 +93,13 @@ def _save_prefs() -> None:
         state.log.exception("Could not save prefs.json")
 
 
-
 def get_user_site(user_id: int) -> str:
     return state._prefs.get(str(user_id), state.DEFAULT_SITE)
-
 
 
 def set_user_site(user_id: int, value: str) -> None:
     state._prefs[str(user_id)] = value
     _save_prefs()
-
 
 
 async def get_site_options(force: bool = False) -> list[dict]:
@@ -122,7 +126,6 @@ async def get_site_options(force: bool = False) -> list[dict]:
     return state._site_opts
 
 
-
 def _label_for(value: str) -> str:
     """Human-readable label for a site token (uses the cache, with a fallback)."""
     for o in state._site_opts:
@@ -133,7 +136,6 @@ def _label_for(value: str) -> str:
     if value.startswith("__cat__:"):
         return "🌐 " + value.split(":", 1)[1].replace("_", " ").title()
     return value.replace("_", " ").title()
-
 
 
 def _site_view(options: list[dict], selected: str, page: int, token: str) -> tuple[str, list[list[Button]]]:
@@ -165,7 +167,7 @@ def is_allowed(event) -> bool:
 
 
 async def deny(event) -> None:
-    state.log.warning("Access denied: %s", event.sender_id)
+    state.log.warning(f"Access denied: {event.sender_id}")
     try:
         await event.respond("You are not authorized to use this bot.")
     except (RPCError, OSError):
@@ -174,7 +176,6 @@ async def deny(event) -> None:
 
 def _cb_parts(event) -> list[str]:
     return event.data.decode("utf-8", "replace").split(":")
-
 
 
 def _poster_url(item: dict) -> str | None:
@@ -197,7 +198,7 @@ async def _edit_or_upgrade_to_photo(event, item: dict, caption: str, buttons=Non
                 event.chat_id, poster, caption=caption, buttons=buttons, parse_mode="html"
             )
         except (RPCError, OSError, ValueError):
-            state.log.warning("Poster upload failed for %r, falling back to text", item.get("title"))
+            state.log.warning(f"Poster upload failed for {item.get('title')!r}, falling back to text")
         else:
             try:
                 await event.delete()
@@ -229,19 +230,12 @@ def _remote_icon(item: dict) -> str:
     return "🎬" if item.get("is_movie") else "📺"
 
 
-_MEDIA_KIND_LABELS = {
-    "movie": "Movie", "series": "Series", "song": "Song",
-    "album": "Album", "book": "Book", "live": "Live",
-}
-
-
 def _type_label(item: dict) -> str:
     """Normalized, human-readable media type for search-result buttons (Movie/Series/...)."""
     kind = str(item.get("media_kind") or "").strip().lower()
     if kind:
         return _MEDIA_KIND_LABELS.get(kind, kind.capitalize())
     return "Movie" if item.get("is_movie") else "Series"
-
 
 
 def _fmt_bytes(n) -> str:
@@ -255,7 +249,6 @@ def _fmt_bytes(n) -> str:
             return f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.1f} TB"
-
 
 
 async def _do_scarica_search(event, query: str) -> None:
@@ -301,7 +294,6 @@ async def _do_scarica_search(event, query: str) -> None:
     await waiting.edit(header, buttons=buttons, parse_mode="html")
 
 
-
 async def _start_remote_download(event, item: dict, season: str | None, episodes: str | None, expected: int = 1) -> None:
     """Starts the download via the GUI and registers it for monitoring (status text in chat, no file ever sent)."""
     payload = {
@@ -333,8 +325,7 @@ async def _start_remote_download(event, item: dict, season: str | None, episodes
         "expected": max(1, expected),
         "was_active": False,
     }
-    state.log.info("Download requested: %s (id=%s, expected=%d)", title, download_id, max(1, expected))
-
+    state.log.info(f"Download requested: {title} (id={download_id}, expected={max(1, expected)})")
 
 
 def _episode_view(title: str, token: str, idx: str, season: str, count: int, page: int) -> tuple[str, list[list[Button]]]:
@@ -378,13 +369,3 @@ async def _send_log_text(event, header: str, text: str) -> None:
         text = text[-limit:]
         header += " (truncated to the last lines)"
     await state.client.send_message(event.chat_id, f"{header}\n\n{text}")
-
-
-__all__ = [
-    '_esc', '_http_json', 'gui_post', 'gui_get', '_remember', '_load_prefs',
-    '_save_prefs', 'get_user_site', 'set_user_site', 'get_site_options',
-    '_label_for', '_site_view', 'is_allowed', 'deny', '_cb_parts',
-    '_poster_url', '_edit_or_upgrade_to_photo', '_downgrade_to_text',
-    '_remote_icon', '_fmt_bytes', '_do_scarica_search', '_start_remote_download',
-    '_episode_view', '_send_log_text',
-]

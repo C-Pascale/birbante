@@ -4,6 +4,8 @@ import importlib
 import logging
 import os
 
+from VibraVid.services._base.site_loader import service_for_alias, service_names
+
 from .base import BaseStreamingAPI
 
 logger = logging.getLogger(__name__)
@@ -32,22 +34,23 @@ _PREFERRED_ORDER = [
     "tubitv",
     "plutotv",
     "rakutentv",
+    "justwatch",
     "chili",
     "timvision",
     "amazon_music",
+    "deezer",
     "youtube",
     "youtube_music",
 ]
-_OPTIONAL_EXTERNAL = {"primevideo", "appletv", "paramountplus", "amazon_music", "disney", "hbomax", "nowtvit", "netflix"}
 _SITE_CATEGORIES: dict[str, str] = {}
-_SITE_ALIASES: dict[str, str] = {
-    "discovery": "aurora",
-    "nove": "aurora",
-    "foodnetwork": "aurora",
-    "homegardentv": "aurora",
-    "realtime": "aurora",
-    "dmax": "aurora",
-}
+__all__ = [
+    "get_available_sites",
+    "get_api",
+    "is_site_available",
+    "normalize_site",
+    "get_load_errors",
+    "reset_site_categories_cache",
+]
 
 
 def _disabled_sites() -> set:
@@ -103,13 +106,13 @@ def _initialize_registry():
             api_cls._indice = idx
             new_registry[module_name] = api_cls
         except Exception as e:
-            if module_name in _OPTIONAL_EXTERNAL and isinstance(e, ModuleNotFoundError):
-                logger.info("'%s' not available in this checkout (optional external service)", module_name)
+            if isinstance(e, ModuleNotFoundError) and module_name not in service_names():
+                logger.info(f"'{module_name}' not available in this checkout (its service is in no imp_service source)")
                 continue
 
             err = f"{module_name}: {type(e).__name__}: {e}"
             load_errors.append(err)
-            logger.warning("Could not load API '%s': %s", module_name, e)
+            logger.warning(f"Could not load API '{module_name}': {e}")
 
     if len(new_registry) >= previous_count:
         _API_REGISTRY.clear()
@@ -119,16 +122,17 @@ def _initialize_registry():
             _API_REGISTRY[k] = v
         for name in disabled:
             _API_REGISTRY.pop(name, None)
-        logger.warning("Reload produced fewer APIs (%d) than before (%d); kept old entries to avoid losing services.", len(new_registry), previous_count,)
+        logger.warning(f"Reload produced fewer APIs ({len(new_registry)}) than before ({previous_count}); kept old entries to avoid losing services.")
 
     _LOAD_ERRORS.extend(load_errors)
+    error_lines = "\n".join(f"  - {err}" for err in load_errors)
 
     if not _API_REGISTRY:
         logger.critical("No streaming APIs could be loaded! Check that all dependencies are installed (pip install -r requirements.txt).")
         if load_errors:
-            logger.critical("Load errors:\n%s", "\n".join(f"  - {err}" for err in load_errors))
+            logger.critical(f"Load errors:\n{error_lines}")
     elif load_errors:
-        logger.warning("%d API(s) failed to load:\n%s", len(load_errors), "\n".join(f"  - {err}" for err in load_errors))
+        logger.warning(f"{len(load_errors)} API(s) failed to load:\n{error_lines}")
 
     _INITIALIZED = True
 
@@ -189,9 +193,11 @@ def reset_site_categories_cache() -> None:
 
 
 def normalize_site(site: str) -> str:
-    """Return the canonical GUI provider identifier, accepting legacy aliases."""
+    """Return the canonical GUI provider identifier, accepting the aliases a service lists in its ``_service``."""
     site_lower = site.lower().strip()
-    return _SITE_ALIASES.get(site_lower, site_lower)
+    if site_lower in service_names():
+        return site_lower
+    return service_for_alias(site_lower) or site_lower
 
 
 def get_api(site: str) -> BaseStreamingAPI:
@@ -228,13 +234,3 @@ def is_site_available(site: str) -> bool:
         True if site is available
     """
     return normalize_site(site) in _API_REGISTRY
-
-
-__all__ = [
-    "get_available_sites",
-    "get_api",
-    "is_site_available",
-    "normalize_site",
-    "get_load_errors",
-    "reset_site_categories_cache",
-]

@@ -4,8 +4,8 @@ import logging
 from dataclasses import replace
 from urllib.parse import urlsplit
 
+from ._la7_artwork import archive_artwork
 from .generic import GenericStreamingAPI
-from .la7_artwork import archive_artwork
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +46,7 @@ class La7API(GenericStreamingAPI):
             try:
                 images.update(archive_artwork(path))
             except Exception:
-                logger.warning("Unable to retrieve LA7 archive artwork for %s", path, exc_info=True)
+                logger.warning(f"Unable to retrieve LA7 archive artwork for {path}", exc_info=True)
         for entry in entries:
             if entry.url:
                 artwork = images.get(urlsplit(entry.url).path)

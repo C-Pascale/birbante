@@ -7,16 +7,19 @@ from rich.console import Console
 
 from VibraVid.services._base import Entries, EntriesManager, site_constants
 from VibraVid.services._base.site_search_manager import make_search_entrypoints
-from VibraVid.utils import TVShowManager
+from VibraVid.utils import TVShowManager, disk_cache
 from VibraVid.utils.http_client import check_region_availability, create_client, get_userAgent
+from VibraVid.utils.scope import current_scope
 
+from . import client as mediaset_client
 from .client import get_client, get_metadata_by_guid
 from .downloader import download_film, download_series
-from .regions import get_region, region_conf
+from .regions import DEFAULT_REGION, REGIONS, get_region, region_conf
 
 indice = 2
 _useFor = "Film_Serie"
 _region = ["IT", "ES"]
+_service = {"label": "Mediaset Infinity"}
 console = Console()
 logger = logging.getLogger(__name__)
 entries_manager = EntriesManager()
@@ -44,6 +47,46 @@ def register_cli_args(parser) -> list:
     group.add_argument("--disable", dest="disable_filters", action="store_true", help="Disable the 10-minute duration filter and the BAD_WORDS category filter.",)
     group.add_argument("--categories", dest="categories", default=None, metavar="NAMES", help="Keep only these categories, comma separated, case-insensitive partial match (e.g. daytime,primetime). Also lifts the BAD_WORDS filter for them.")
     return ["url", "country", "disable_filters", "categories"]
+
+
+def interactive_login_available(options: dict) -> bool:
+    """Only regions with a TV code login (Italy) get 'Log in / pair device'."""
+    country = str((options or {}).get("country") or DEFAULT_REGION).strip().lower()
+    return bool(REGIONS.get(country, REGIONS[DEFAULT_REGION]).get("tv_login_url"))
+
+
+def active_login_kind() -> str | None:
+    """Return 'tv' when Mediaset Infinity has an active cached TV session."""
+    conf = region_conf()
+    login_key = conf.get("login_key")
+    if disk_cache.get_active_login("mediasetinfinity") == "tv":
+        return "tv"
+    if login_key and disk_cache.load("mediasetinfinity", f"{login_key}_session"):
+        return "tv"
+    return None
+
+
+def interactive_login() -> bool:
+    """Log in now with the TV code ('Log in / pair device' in the web GUI / TUI) in the region of --country (only Italy has one)."""
+    conf = region_conf()
+    was_tv = disk_cache.get_active_login("mediasetinfinity") == "tv"
+    logged_in = False
+    if not conf.get("tv_login_url"):
+        raise RuntimeError(f"Mediaset Infinity {get_region().upper()} has no TV code login")
+
+    if not was_tv:
+        disk_cache.set_active_login("mediasetinfinity", "tv")
+    mediaset_client._api_by_region.pop((get_region(), current_scope()), None)  # a new client logs in again
+    try:
+        logged_in = not get_client().is_anonymous
+    finally:
+        if logged_in:
+            disk_cache.set_active_login("mediasetinfinity", "tv")
+            console.print("[cyan][+][/cyan] [white]Active session set to TV (saved in cache)[/white]")
+        elif not was_tv:  # failed or cancelled: restore previous cache state
+            disk_cache.set_active_login("mediasetinfinity", None)
+            mediaset_client._api_by_region.pop((get_region(), current_scope()), None)
+    return logged_in
 
 
 def _resolve_es_url(url: str):

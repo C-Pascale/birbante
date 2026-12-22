@@ -1,20 +1,22 @@
 # 16.03.25
 
 import re
-import sys
 
 from rich.console import Console
 
+from VibraVid.core.ui.pair_codes import can_pair
 from VibraVid.services._base import Entries, EntriesManager, site_constants
 from VibraVid.services._base.site_search_manager import make_search_entrypoints
 from VibraVid.utils import TVShowManager, config_manager, disk_cache
 
+from . import client as crunchyroll_client
 from .client import CrunchyrollClient
 from .downloader import download_film, download_series
 from .scrapper import GetSerieInfo
 
 indice = 5
 _useFor = "Anime"
+_service = {"label": "Crunchyroll", "tmdb_tv": True, "login": "required"}
 console = Console()
 entries_manager = EntriesManager()
 table_show_manager = TVShowManager()
@@ -52,6 +54,32 @@ def _resolve_url_to_item(url: str):
     return {"id": series_id, "name": name, "type": "tv", "url": f"https://www.crunchyroll.com/series/{series_id}", "image": None}
 
 
+def active_login_kind() -> str | None:
+    """Return 'tv' when Crunchyroll has an active cached TV session."""
+    if disk_cache.get_active_login("crunchyroll") == "tv":
+        return "tv"
+    cached_tv = disk_cache.load("crunchyroll", "token_tv")
+    if isinstance(cached_tv, dict) and (cached_tv.get("access_token") or cached_tv.get("refresh_token")):
+        return "tv"
+    return None
+
+
+def interactive_login() -> bool:
+    """Log in now ('Log in / pair device' in the web GUI / TUI): saved TV session, else email/password, else the TV pair code."""
+    crunchyroll_client._tv_code_failed = False
+    client = CrunchyrollClient()
+    try:
+        if not client.use_tv:
+            client._configure(use_tv=True)
+        client._tv_authenticate()
+    finally:
+        client.close()
+
+    disk_cache.set_active_login("crunchyroll", "tv")
+    console.print("[cyan][+][/cyan] [white]Active session set to TV (saved in cache)[/white]")
+    return True
+
+
 def title_search(query: str) -> int:
     """
     Search for titles based on a search query.
@@ -72,8 +100,8 @@ def title_search(query: str) -> int:
         isinstance(cached, dict) and (cached.get("access_token") or cached.get("refresh_token"))
         for cached in (disk_cache.load("crunchyroll", "token"), disk_cache.load("crunchyroll", "token_tv"))
     )
-    if not (device_id or etp_rt or has_cache or has_tv_login or sys.stdin.isatty()):
-        console.print("[yellow]\nWarning: Crunchyroll has no login (TV pair code, email/password or device_id/etp_rt), search will return no results for this site.\n")
+    if not (device_id or etp_rt or has_cache or has_tv_login or can_pair()):
+        console.print("[yellow]\nWarning: Crunchyroll has no login (TV pair code with 'Log in / pair device', email/password or device_id/etp_rt), search will return no results for this site.\n")
         return 0
 
     client = CrunchyrollClient()

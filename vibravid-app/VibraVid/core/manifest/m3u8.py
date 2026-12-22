@@ -51,10 +51,6 @@ def _make_rendition_id(group_id: str, language: str, name: str) -> str:
     return ":".join(parts) if parts else "unknown"
 
 
-def _infer_video_range_from_codecs(codecs: str) -> str:
-    return infer_video_range(codecs)
-
-
 def _sniff_audio_codec_from_uri(uri: str) -> str:
     """Best-effort per-track codec hint from the rendition URI's filename."""
     filename = uri.rsplit("/", 1)[-1].lower()
@@ -486,7 +482,7 @@ class HLSParser:
 
         s.supplemental_codecs = self._attr(line, "SUPPLEMENTAL-CODECS", "")
         vr = self._attr(line, "VIDEO-RANGE", "").upper()
-        s.video_range = vr if vr else _infer_video_range_from_codecs(s.codecs)
+        s.video_range = vr if vr else infer_video_range(s.codecs)
 
         hdcp = self._attr(line, "HDCP-LEVEL", "").upper()
         if hdcp:
@@ -605,7 +601,7 @@ class HLSParser:
         
         full_uri = uri_m.group(1)
         keyid_m = re.search(r'KEYID=0x([0-9A-Fa-f]{16,})', attrs, re.IGNORECASE)
-        if keyid_m and not info.kid:
+        if keyid_m:
             info.set_kid(keyid_m.group(1))
 
         try:
@@ -678,6 +674,25 @@ class HLSParser:
             elif full_uri.startswith("skd:"):
                 info.method = "SAMPLE-AES"
                 info.set_pssh(full_uri, DRMType.FAIRPLAY, key_uri=full_uri)
+                skd_body = full_uri.split("://", 1)[1].strip() if "://" in full_uri else full_uri[4:].strip()
+                if skd_body:
+                    clean_hex = skd_body.replace("-", "")
+                    if len(clean_hex) == 32 and all(c in "0123456789abcdefABCDEF" for c in clean_hex):
+                        info.set_kid(clean_hex.lower())
+                    else:
+                        try:
+                            pad = skd_body + "=" * (-len(skd_body) % 4)
+                            skd_js = json.loads(base64.b64decode(pad).decode("utf-8"))
+                            if isinstance(skd_js, dict):
+                                for kfield in ("key_id", "kid", "key-id", "keyId", "id"):
+                                    kval = skd_js.get(kfield)
+                                    if isinstance(kval, str):
+                                        kh = kval.replace("-", "").strip()
+                                        if len(kh) == 32 and all(c in "0123456789abcdefABCDEF" for c in kh):
+                                            info.set_kid(kh.lower())
+                                            break
+                        except Exception:
+                            pass
 
         except Exception as exc:
             logger.error(f"HLSParser DRM probe error: {exc}")

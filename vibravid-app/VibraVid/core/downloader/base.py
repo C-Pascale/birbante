@@ -15,6 +15,8 @@ from rich.console import Console
 
 from VibraVid.core.downloader._media_tokens import MEDIA_PLACEHOLDERS, media_token_values, strip_media_tokens
 from VibraVid.core.downloader.drm_keys import build_key_fallback
+from VibraVid.core.downloader.util._delay import download_delay
+from VibraVid.core.downloader.util.extra_video import ExtraVideoOutputs, requested_extra_videos
 from VibraVid.core.downloader.util.live_switches import (
     any_selected_encrypted,
     live_decrypt_allowed,
@@ -32,6 +34,7 @@ from VibraVid.core.muxing import (
 from VibraVid.core.muxing.helper.audio import audio_ext_for_codec
 from VibraVid.core.muxing.helper.video import get_media_metadata
 from VibraVid.core.muxing.helper.video.hybrid import download_other_tracks
+from VibraVid.core.ui.outcome import DOWNLOADS_OFF, FILE_EXISTS, NO_TRACK_MATCHED, report_skipped
 from VibraVid.core.ui.tracker import context_tracker, download_tracker
 from VibraVid.core.utils.media_players import MediaPlayers
 from VibraVid.core.utils.track_order import effective_select_filter, order_tracks
@@ -40,6 +43,7 @@ from VibraVid.services._base.sidecars import Sidecars
 from VibraVid.setup import get_ffmpeg_path
 from VibraVid.utils import config_manager, os_manager
 from VibraVid.utils.hooks import execute_hooks
+from VibraVid.utils.system.disk_space import free_space_note, is_no_space_error, low_disk_warning
 from VibraVid.utils.system.proc import run_logged
 
 console = Console()
@@ -49,7 +53,6 @@ EXTENSION_OUTPUT = config_manager.config.get("PROCESS", "extension")
 MERGE_SUBTITLES = config_manager.config.get_bool("PROCESS", "merge_subtitle")
 MERGE_AUDIO = config_manager.config.get_bool("PROCESS", "merge_audio")
 CLEANUP_TMP = config_manager.config.get_bool("DOWNLOAD", "cleanup_tmp_folder")
-DELAY_SS = config_manager.config.get_int("DOWNLOAD", "delay_after_download")
 MUX_ENGINE = config_manager.config.get("PROCESS", "engine", default="ffmpeg")
 
 
@@ -71,12 +74,17 @@ class DownloadResult(NamedTuple):
     def ok(self) -> bool:
         return self.path is not None and not self.stopped and not self.error
 
+    @property
+    def failed(self) -> bool:
+        """True when nothing came out of it, even if the service gave no reason: not the same as ``not ok``, a skipped file has no path either."""
+        return bool(self.error) or (self.stopped and not self.path)
+
     @classmethod
     def from_raw(cls, result: object) -> "DownloadResult":
-        """Coerce a legacy return value (None, 2-tuple or 3-tuple) into a DownloadResult."""
+        """Coerce a legacy return value (None, False, 2-tuple or 3-tuple) into a DownloadResult."""
         if isinstance(result, DownloadResult):
             return result
-        if result is None:
+        if result is None or result is False:
             return cls(None, True, "no result")
         if isinstance(result, tuple):
             path = result[0] if len(result) >= 1 else None
@@ -87,7 +95,7 @@ class DownloadResult(NamedTuple):
         return cls(str(result), False, None)
 
 
-class BaseDownloader:
+class BaseDownloader(ExtraVideoOutputs):
     # True for protocols whose encrypted tracks the chunks pipe (flux --chunks | ffmpeg) can mux without live decrypt.
     supports_chunks_pipe = False
 
@@ -246,10 +254,10 @@ class BaseDownloader:
             context_tracker.capture_keys.extend(self._format_keys(keys))
             return
 
-        if context_tracker.export_file is None:
+        if not context_tracker.exporting:
             return
 
-        from VibraVid.core.downloader.util._export import is_synthetic, track_links, write_export
+        from VibraVid.core.downloader.util._export import export_media, is_synthetic, track_links
         from VibraVid.remote.capture import media_from_downloader
 
         try:
@@ -261,7 +269,7 @@ class BaseDownloader:
         media.site = self._resolve_track_info()[2] or None
         if is_synthetic(media):
             media.tracks = track_links(streams) or None
-        write_export(media, context_tracker.export_file)
+        export_media(media)
 
     def _no_media_downloaded(self, status: dict) -> bool:
         """Return True when the download produced absolutely nothing."""
@@ -292,8 +300,8 @@ class BaseDownloader:
             return DownloadResult(self.output_path, False, None)
 
         # Key capture re-runs a download that may already exist on the server's disk: never short-circuit it.
-        if self.file_already_exists and context_tracker.capture_keys is None and context_tracker.export_file is None:
-            console.print("[yellow]File already exists.")
+        if self.file_already_exists and context_tracker.capture_keys is None and not context_tracker.exporting:
+            report_skipped(FILE_EXISTS, self.output_path)
             return DownloadResult(self.output_path, False, None)
 
         if context_tracker.resolve_only:
@@ -305,8 +313,45 @@ class BaseDownloader:
         self._create_work_dirs()
         return None
 
+    def _without_download(self) -> "DownloadResult | None":
+        """Called when the tracks are chosen and no key was asked for yet: hand them to the player (``capture_streams``) or add the title to its library (``strm``). ``None`` = download as usual."""
+        if context_tracker.capture_streams is not None:
+            context_tracker.capture_streams.append(self.media_downloader)
+            return DownloadResult(self.output_path, False, None)
+        if context_tracker.strm is None:
+            return None
+
+        from VibraVid.restream import library
+
+        try:
+            path = library.add_manifest(self)
+        except Exception as exc:
+            logger.warning(f"Cannot add {self.filename_base!r} to the player: {exc}", exc_info=True)
+            console.print(f"[red]{exc}")
+            return self._fail(str(exc))
+        finally:
+            shutil.rmtree(self.output_dir, ignore_errors=True)
+            self._remove_unused_dirs()
+
+        library.finish(path, self._sidecar_target, self.download_id)
+        return DownloadResult(path, False, None)
+
+    def _remove_unused_dirs(self) -> None:
+        """Take back the folders created for a file that was not written there."""
+        for folder in self._created_dirs:
+            try:
+                os.rmdir(folder)
+            except OSError:  # something is in it
+                return
+
     def _create_work_dirs(self) -> None:
         """Create the temp folder and the output folder: the temp folder used to create the second as a side effect, which stops being true when it lives elsewhere (DOWNLOAD.temp_root)."""
+        folder = os.path.dirname(os.path.abspath(self.output_path))
+        self._created_dirs = []  # deepest first
+        while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
+            self._created_dirs.append(folder)
+            folder = os.path.dirname(folder)
+
         os_manager.create_path(self.output_dir)
         os_manager.create_path(os.path.dirname(self.output_path) or ".")
 
@@ -321,9 +366,24 @@ class BaseDownloader:
         if self.download_id:
             download_tracker.update_status(self.download_id, text)
 
+    def _warn_low_disk(self, streams) -> None:
+        """Print one warning line when the temp/output volume looks too small for the selected tracks (never stops the download)."""
+        decrypt_after = any_selected_encrypted(streams) and not live_decrypt_allowed()
+        warning = low_disk_warning(streams, self.output_dir, self.output_path, decrypt_after)
+        if warning:
+            logger.warning(warning)
+            console.print(f"[yellow][!] {warning}")
+
+    def _with_free_space(self, error: str) -> str:
+        """*error* plus the free space of the temp volume when the disk ran out of space."""
+        if not is_no_space_error(error) and not is_no_space_error(getattr(self, "last_merge_result", None)):
+            return error
+        note = free_space_note(self.output_dir)
+        return f"{error} ({note})" if note and note not in error else error
+
     def _new_media_downloader(self, url: str, headers: dict, manifest_content: str | None, manifest_protocol: str, **extra) -> MediaDownloader:
         """MediaDownloader for this download: only url/headers/content/protocol change between HLS, DASH and ISM, the rest is download-wide."""
-        return MediaDownloader(
+        media_downloader = MediaDownloader(
             url=url,
             output_dir=self.output_dir,
             filename=self.filename_base,
@@ -340,6 +400,8 @@ class BaseDownloader:
             live_tail_seconds=getattr(self, "live_tail_seconds", None),
             **extra,
         )
+        media_downloader.extra_video_qualities = tuple(requested_extra_videos())
+        return media_downloader
 
     def _attach_key_fallback(
         self,
@@ -370,16 +432,22 @@ class BaseDownloader:
     def _no_match_result(self) -> "DownloadResult | None":
         """Terminal result when -sv/-sa/-ss with --skip-no-match matched no track, else ``None``."""
         if getattr(self.media_downloader, "no_match_skip", False):
-            console.print("[yellow]Skipping — no track matched the requested video/audio/subtitle filter (-sv/-sa/-ss).")
+            report_skipped(NO_TRACK_MATCHED, self.output_path)
+            download_tracker.discard(self.download_id)
             return DownloadResult(self.output_path, False, None)
         return None
 
     def _skip_download_result(self) -> "DownloadResult":
-        """Result of the ``DOWNLOAD.skip_download`` switch (and of ``--export``): optional pause, then the (never downloaded) output path."""
-        if DELAY_SS > 0 and context_tracker.capture_keys is None:
-            what = "Exported" if context_tracker.export_file is not None else "Skipping download as per configuration"
-            console.print(f"\n[yellow]{what} and sleeping {DELAY_SS} seconds...")
-            time.sleep(DELAY_SS)
+        """Result of the ``DOWNLOAD.skip_download`` switch (and of ``--export`` / ``--export-keys``): optional pause, then the (never downloaded) output path."""
+        delay = download_delay()
+        if context_tracker.capture_keys is None and not context_tracker.exporting:
+            report_skipped(DOWNLOADS_OFF, self.output_path)
+        download_tracker.discard(self.download_id)
+
+        if delay > 0 and context_tracker.capture_keys is None:
+            what = "Exported" if context_tracker.exporting else "Skipping download as per configuration"
+            console.print(f"\n[yellow]{what} and sleeping {delay} seconds...")
+            time.sleep(delay)
         
         return DownloadResult(self.output_path, False, None)
 
@@ -443,14 +511,16 @@ class BaseDownloader:
             if self.download_id and download_tracker.is_stopped(self.download_id):
                 return self._fail("cancelled")
             
-            merge_error = self.error or "Merge failed"
+            merge_error = self._with_free_space(self.error or "Merge failed")
             logger.error(merge_error)
             return self._fail(merge_error)
 
+        self._save_extra_videos(final_file, status)
         self._finalize(final_file=final_file)
-        if DELAY_SS > 0:
-            console.print(f"\n[green]Sleeping {DELAY_SS} seconds before finishing...")
-            time.sleep(DELAY_SS)
+        delay = download_delay()
+        if delay > 0:
+            console.print(f"\n[green]Sleeping {delay} seconds before finishing...")
+            time.sleep(delay)
 
         return DownloadResult(self.output_path, False, self.error or None)
 
@@ -494,6 +564,11 @@ class BaseDownloader:
         )
         if _hybrid_video:
             logger.info("streaming_mux: not enabled (hybrid video tracks present)")
+            return
+
+        # The extra qualities are muxed with the main file's tracks once it is complete
+        if any(getattr(s, "extra_quality", "") for s in getattr(media_downloader, "streams", None) or []):
+            logger.info("streaming_mux: not enabled (extra qualities are downloaded too)")
             return
 
         media_downloader.enable_streaming_mux(self.output_path, chapters=self.chapters)
@@ -754,7 +829,10 @@ class BaseDownloader:
             self.error = "The video track is much shorter than the audio (its merge was cut short); no file was muxed and the temporary files were kept"
 
         if not self._merge_output_ok(merged_file):
+            if not self.error and (result_json or {}).get("error_line"):
+                self.error = result_json["error_line"]
             return None
+        
         # Chapters are already baked into merged_file by join_media() above — no separate _inject_chapters() pass needed.
         return self._embed_poster(merged_file)
 
@@ -989,6 +1067,10 @@ class BaseDownloader:
             if verified_ok:
                 retag_file(self.output_path)
                 Sidecars.write_for(self.output_path, getattr(self, "_sidecar_target", None))
+                self._place_extra_videos()
+                from VibraVid.restream.library import remove_strm
+
+                remove_strm(self.output_path)
 
             if self.output_path and os.path.exists(self.output_path):
                 title, media_type, site, _ = self._resolve_track_info()

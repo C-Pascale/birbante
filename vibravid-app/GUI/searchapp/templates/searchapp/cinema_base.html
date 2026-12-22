@@ -1,20 +1,20 @@
-{% load static %}
-<!doctype html>
+{% load static theme_tags %}<!doctype html>
 {% comment %}
-	Guscio della UI. Layout tutto in cinema.css, palette fissa (niente
-	selettore temi).
+	UI shell. The layout is all in cinema.css; an installed theme (Settings -> Themes) adds its own stylesheet
+	after cinema.css and only changes the palette and the look, never a template.
 {% endcomment %}
 <html lang="{{ gui_lang|default:'en' }}">
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="theme-color" content="#0B0B10" />
-		<title>{% block title %}ARROWAR{% endblock %}</title>
+		<title>{% block title %}VibraVid{% endblock %}</title>
 
 		<link rel="icon" type="image/png" href="{% static 'searchapp/img/favicon.png' %}" />
 		<link rel="apple-touch-icon" href="{% static 'searchapp/img/favicon.png' %}" />
 
 		<link rel="stylesheet" href="{% static 'searchapp/cinema.css' %}" />
+		{% theme_stylesheet %}
 		<style>
 			/* App-update banner: kept inline (not in cinema.css) so it needs no cache-busting of its own -- this file is always served fresh. */
 			.cn-upd-banner {
@@ -51,9 +51,18 @@
 			della fila si legge attraverso il logo (§7.4).
 		{% endcomment %}
 		<header class="cn-top{% block top_float %}{% endblock %}" id="cn-top">
-			<a class="cn-wordmark" href="{% url 'search_home' %}">ARRO<i>WAR</i></a>
+			{% comment %}
+				Small screens: the row of sections does not fit and, in landscape,
+				never reaches the 760px breakpoint, so the links end up off-screen.
+				The burger takes over below 900px and opens the same <nav>, stacked.
+			{% endcomment %}
+			<button class="cn-burger" type="button" id="cn-burger"
+			        aria-controls="cn-menu" aria-expanded="false" aria-label="Sections">
+				<span></span><span></span><span></span>
+			</button>
 
-			<nav class="cn-menu" aria-label="Sections">
+
+			<nav class="cn-menu" aria-label="Sections" id="cn-menu">
 				<a href="{% url 'search_home' %}"
 				   {% if nav_active == 'search' %}aria-current="page"{% endif %}>Search</a>
 				<a href="{% url 'download_dashboard' %}"
@@ -68,13 +77,49 @@
 
 			<div class="cn-top-right">
 				<span class="cn-vtag">v{{ app_version }}</span>
+				{% include "searchapp/_notify_bell.html" %}
 				{% include "searchapp/_lang_select.html" %}
 				{% if gui_auth_enabled %}
 				<form method="post" action="{% url 'logout' %}" style="display:inline">{% csrf_token %}<button class="cn-donate" type="submit" style="cursor:pointer">Logout</button></form>
 				{% endif %}
-				<a class="cn-donate" href="https://www.paypal.com/donate/?hosted_button_id=UXTWMT8P6HE2C" target="_blank" rel="noopener">Donate</a>
 			</div>
 		</header>
+
+		<script>
+			(function () {
+				"use strict";
+				var burger = document.getElementById("cn-burger");
+				var menu = document.getElementById("cn-menu");
+				if (!burger || !menu) return;
+
+				function setOpen(open) {
+					menu.classList.toggle("is-open", open);
+					burger.setAttribute("aria-expanded", String(open));
+				}
+
+				burger.addEventListener("click", function (event) {
+					event.stopPropagation();
+					setOpen(!menu.classList.contains("is-open"));
+				});
+				menu.addEventListener("click", function (event) {
+					if (event.target.closest("a")) setOpen(false);
+				});
+				document.addEventListener("click", function (event) {
+					if (!menu.classList.contains("is-open")) return;
+					if (!menu.contains(event.target) && !burger.contains(event.target)) setOpen(false);
+				});
+				document.addEventListener("keydown", function (event) {
+					if (event.key !== "Escape" || !menu.classList.contains("is-open")) return;
+					// focus inside the menu would be lost when it hides: give it back to the burger
+					var hadFocus = menu.contains(document.activeElement);
+					setOpen(false);
+					if (hadFocus) burger.focus();
+				});
+				window.addEventListener("resize", function () {
+					if (window.innerWidth > 900) setOpen(false);
+				});
+			})();
+		</script>
 
 		{% comment %}
 			App-update banner (not the "Update binaries" panel in Settings, which
@@ -163,14 +208,19 @@
 		</script>
 
         {{ audio_language_config|json_script:"cn-audio-config" }}
+        {% if restream_enabled %}<script src="{% static 'searchapp/jellyfin.js' %}?v={{ app_version }}"></script>{% endif %}
         <script src="{% static 'searchapp/audio_languages.js' %}?v={{ app_version }}&audio_ui=2"></script>
-        <script src="{% static 'searchapp/quality.js' %}"
+        <script src="{% static 'searchapp/quality.js' %}?v={{ app_version }}"
                 data-quality-url="{% url 'available_qualities' %}"
                 data-download-url="{% url 'start_download' %}"
-                data-watchlist-url="{% url 'add_to_watchlist' %}"></script>
-        <script src="{% static 'searchapp/watchlist_picker.js' %}"
                 data-watchlist-url="{% url 'add_to_watchlist' %}"
-                data-metadata-url="{% url 'series_metadata' %}"></script>
+                data-max-quality="{{ max_quality }}"
+                data-quality-targets="{{ quality_targets }}"></script>
+        <script src="{% static 'searchapp/watchlist_picker.js' %}?v={{ app_version }}"
+                data-watchlist-url="{% url 'add_to_watchlist' %}"
+                data-metadata-url="{% url 'series_metadata' %}"
+                data-max-quality="{{ max_quality }}"
+                data-quality-targets="{{ quality_targets }}"></script>
         <script src="{% static 'scheduleapp/schedule.js' %}"
                 data-css="{% static 'scheduleapp/schedule.css' %}"
                 data-csrf="{{ csrf_token }}"

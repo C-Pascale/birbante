@@ -3,6 +3,8 @@
 import logging
 import re
 
+from VibraVid.core.drm.system import normalize_kid
+
 logger = logging.getLogger(__name__)
 
 
@@ -20,7 +22,7 @@ class KeysManager:
     def add_keys(self, keys) -> None:
         """Parse *keys* (any supported form), normalise, validate and append, skipping duplicates."""
         for kid, key in self._iter_pairs(keys):
-            ckid, ckey = self._clean(kid), self._clean(key)
+            ckid, ckey = normalize_kid(kid), normalize_kid(key)
 
             if not self._HEX32_RE.match(ckey):
                 logger.warning(f"Skipping key with invalid format (expected 32 hex chars, got len={len(ckey)}): kid={ckid[:8]}...")
@@ -48,11 +50,6 @@ class KeysManager:
     def get_rejected_list(self) -> list[str]:
         """Raw ``"kid:key"`` strings that failed validation while parsing"""
         return list(self._rejected)
-
-    @staticmethod
-    def _clean(value: str) -> str:
-        """Canonical form for a KID or KEY: dash-stripped, trimmed, lowercase hex."""
-        return str(value).replace("-", "").strip().lower()
 
     def _iter_pairs(self, keys):
         """Yield raw (uncleaned) ``(kid, key)`` pairs from any supported representation."""
@@ -93,7 +90,7 @@ class KeysManager:
                     if token and ":" in token:
                         logger.warning(f"Skipping malformed key segment (expected 32 hex chars on each side of ':'): {token!r}")
                         kid_raw, _, key_raw = token.partition(":")
-                        self._rejected.append(f"{self._clean(kid_raw)}:{self._clean(key_raw)}")
+                        self._rejected.append(f"{normalize_kid(kid_raw)}:{normalize_kid(key_raw)}")
 
                 yield from (m.groups() for m in matches)
                 return
@@ -153,13 +150,24 @@ class KeysManager:
 
     @classmethod
     def resolve_fixed_key(
-        cls, encrypted_path: str, detected_kid: str | None, normalized_keys: list[tuple[str, str]]
+        cls,
+        encrypted_path: str,
+        detected_kid: str | None,
+        normalized_keys: list[tuple[str, str]],
+        scheme: str | None = None,
     ) -> list[tuple[str, str]]:
         """For fixed-key streams (all-zero KID) with multiple candidates, refuse to guess.
 
-        `detected_kid` already comes from `flux -d -j`'s `default_kid`.
+        Exception: FairPlay ``cbcs`` / ``cbc2`` streams carry per-``stsd`` ``default_constant_iv``
+        values with an all-zero ``default_kid`` and pass ``IV:KEY`` pairs so ``flux`` matches each
+        segment by IV.
         """
         if not cls.is_zero_kid(detected_kid) or len(normalized_keys) <= 1:
+            return normalized_keys
+
+        if (scheme or "").lower() in ("cbcs", "cbc2") and all(
+            cls._HEX32_RE.match(k) and not cls.is_zero_kid(k) for k, _ in normalized_keys
+        ):
             return normalized_keys
 
         logger.error(f"Fixed-key stream ({encrypted_path}) with multiple candidate keys but no resolvable KID (flux found no matching PSSH either); refusing to guess a key")

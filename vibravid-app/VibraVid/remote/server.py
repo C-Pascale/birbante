@@ -1,5 +1,6 @@
 # 12.10.26
 
+import contextlib
 import hmac
 import logging
 import os
@@ -9,6 +10,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from VibraVid.core.run_plan import RunPlan
 from VibraVid.core.ui.tracker import context_tracker
 
 from .capture import CaptureBuffer, capturing
@@ -175,13 +177,7 @@ def _clean_options(options: dict | None) -> dict:
 
 def run_for_client(identity: Identity, site: str, options: dict | None, fn):
     """Run *fn* on a worker thread as the client behind *identity* (its credentials, its caches, its service options)."""
-    def work():
-        context_tracker.site_name = site
-        context_tracker.hide_manifest_info = True
-        context_tracker.site_options = _clean_options(options)
-        return fn()
-
-    return _in_thread(work, identity=identity)
+    return _in_thread(job_runner(site, options, fn), identity=identity)
 
 
 def learn_login_sections(site: str, names) -> None:
@@ -209,8 +205,9 @@ def resolve_media(
     episodes: str | None,
     site_options: dict | None = None,
     identity: Identity | None = None,
+    plan: RunPlan | None = None,
 ) -> tuple[list[ResolvedMedia], list[dict]]:
-    """Run the service's own download flow for *media_item* in capture mode."""
+    """Run the service's own download flow for *media_item* in capture mode, with the options of *plan* when given."""
     is_movie = bool(payload.get("is_movie")) or not season
 
     def work() -> tuple[list[ResolvedMedia], list[dict]]:
@@ -223,7 +220,7 @@ def resolve_media(
         context_tracker.season = int(season) if str(season or "").isdigit() else 0
         context_tracker.episode = int(episodes) if str(episodes or "").isdigit() else 0
         context_tracker.site_options = _clean_options(site_options)
-        with capturing(buffer):
+        with (plan or RunPlan()).apply(), capturing(buffer):
             try:
                 api.start_download(media_item, season=season, episodes=episodes)
             except Exception as exc:  # noqa: BLE001
@@ -293,7 +290,8 @@ class LoginJob:
     MAX_SECONDS = 600
     IDLE_SECONDS = 300
 
-    def __init__(self, job_id: str, username: str, ip: str, identity: Identity, run):
+    def __init__(self, job_id: str, username: str, ip: str, identity: Identity | None, run):
+        """*identity* is the remote client's; ``None`` runs the login as this machine (the web GUI's own login button)."""
         self.id, self.username, self.ip, self.identity = job_id, username, ip, identity
         self._run_fn = run
         self.status = "running"
@@ -301,6 +299,7 @@ class LoginJob:
         self.error: str | None = None
         self._out: list[str] = []
         self._prompt: dict | None = None
+        self._pair: dict | None = None
         self._answer: str | None = None
         self._seq = 0
         self._delivered_seq = 0
@@ -313,28 +312,34 @@ class LoginJob:
         threading.Thread(target=self._run, name=f"login-{self.id[:6]}", daemon=True).start()
 
     def _run(self) -> None:
+        from VibraVid.core.ui.pair_codes import bind_pair_sink
+
         from .isolation import bind_job
 
-        lock = site_lock(self.identity.site)
-        if not lock.acquire(timeout=60):
-            self._finish("failed", error=f"{self.identity.site} is busy with another request")
+        identity = self.identity
+        lock = site_lock(identity.site) if identity is not None else None
+        if lock is not None and not lock.acquire(timeout=60):
+            self._finish("failed", error=f"{identity.site} is busy with another request")
             return
         try:
-            prepare(self.identity.site, self.identity.scope)
-            with self.identity.active(), bind_job(self):
+            if identity is not None:
+                prepare(identity.site, identity.scope)
+            with identity.active() if identity is not None else contextlib.nullcontext(), bind_job(self), bind_pair_sink(self):
                 result = self._run_fn()
             self._finish("done", result=None if result is None else bool(result))
         except BaseException as exc:  # noqa: BLE001 - reported to the client
             logger.info(f"login job {self.id[:6]}: {type(exc).__name__}: {exc}")
             self._finish("failed", error=str(exc) or type(exc).__name__)
         finally:
-            forget(self.identity.site, self.identity.scope)
-            lock.release()
+            if lock is not None:
+                forget(identity.site, identity.scope)
+                lock.release()
 
     def _finish(self, status: str, result=None, error: str | None = None) -> None:
         with self._cond:
             self.status, self.result, self.error = status, result, error
             self._prompt = None
+            self._pair = None
             self._cond.notify_all()
 
     def say(self, text: str) -> None:
@@ -342,6 +347,19 @@ class LoginJob:
             with self._cond:
                 self._out.append(text)
                 self._cond.notify_all()
+
+    def show(self, info: dict) -> None:
+        with self._cond:
+            self._pair = dict(info)
+            self._cond.notify_all()
+
+    def clear(self) -> None:
+        with self._cond:
+            self._pair = None
+            self._cond.notify_all()
+
+    def cancelled(self) -> bool:
+        return self._aborted
 
     def _check_alive(self) -> None:
         now = time.monotonic()
@@ -419,6 +437,7 @@ class LoginJob:
                 "status": self.status,
                 "output": output,
                 "prompt": dict(self._prompt) if self._prompt else None,
+                "pair": dict(self._pair) if self._pair else None,
                 "done": finished,
                 "result": self.result if finished else None,
                 "error": self.error if finished else None,
@@ -466,10 +485,11 @@ class JobStore:
             stale = now - job.last_seen > LoginJob.IDLE_SECONDS + 60
             if stale or (job.finished and now - job.last_seen > 120):
                 job.abort()
-                job.identity.wipe()
+                if job.identity is not None:
+                    job.identity.wipe()
                 del self._jobs[job_id]
 
-    def create(self, username: str, ip: str, identity: Identity, run) -> LoginJob:
+    def create(self, username: str, ip: str, identity: Identity | None, run) -> LoginJob:
         with self._lock:
             self._purge()
             if len(self._jobs) >= self.MAX_JOBS:
@@ -492,13 +512,14 @@ class JobStore:
     def close(self, job: LoginJob) -> None:
         """The client has had the final answer: nothing about it stays."""
         job.abort()
-        job.identity.wipe()
+        if job.identity is not None:
+            job.identity.wipe()
         with self._lock:
             self._jobs.pop(job.id, None)
 
 
 def job_runner(site: str, options: dict | None, call):
-    """The function a login job runs on its thread: the service's context first, then *call*."""
+    """What a worker thread runs for *site*: the service's context first, then *call*."""
     def run():
         context_tracker.site_name = site
         context_tracker.hide_manifest_info = True

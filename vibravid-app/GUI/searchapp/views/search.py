@@ -18,6 +18,7 @@ from ..forms import DownloadForm, SearchForm
 from ._shared import _known_series_tmdb_id, _media_item_to_display_dict, _resolve_global_sites, _run_global_search
 
 logger = logging.getLogger(__name__)
+__all__ = ['search', 'resolve_tmdb_posters']
 
 
 @require_http_methods(["GET", "POST"])
@@ -46,7 +47,7 @@ def search(request: HttpRequest) -> HttpResponse:
     # Global / per-category search across multiple services.
     global_sites = _resolve_global_sites(site)
     if global_sites is not None:
-        results, failed = _run_global_search(query, global_sites)
+        results, failed = _run_global_search(query, global_sites, group_anime=True)
         if failed:
             messages.warning(request, f"Some sources didn't respond fully: {', '.join(failed)}")
         return render(
@@ -66,7 +67,7 @@ def search(request: HttpRequest) -> HttpResponse:
 
     try:
         api = get_api(site)
-        media_items = api.search(query)
+        media_items = api.group_search_results(api.search(query))
         for warning in getattr(api, "search_warnings", []):
             messages.warning(request, warning)
         results = [_media_item_to_display_dict(item, site) for item in media_items]
@@ -116,7 +117,7 @@ def _resolve_episode_artwork(items: list[dict[str, Any]]) -> tuple[dict[Any, str
                     year=head.get("year"), site_name=head.get("site"),
                 )
             except (KeyError, TypeError, ValueError, AttributeError):
-                logger.debug("[resolve_tmdb_posters] series lookup failed for %s", head.get("name"), exc_info=True)
+                logger.debug(f"[resolve_tmdb_posters] series lookup failed for {head.get('name')}", exc_info=True)
                 continue
 
         if not series_tmdb_id:
@@ -128,14 +129,14 @@ def _resolve_episode_artwork(items: list[dict[str, Any]]) -> tuple[dict[Any, str
                 site_season = int(item.get("season"))
                 site_episode = int(item.get("episode"))
             except (TypeError, ValueError):
-                logger.debug("[resolve_tmdb_posters] unusable season/episode for index=%s", item.get("index"))
+                logger.debug(f"[resolve_tmdb_posters] unusable season/episode for index={item.get('index')}")
                 continue
             try:
                 real_season, real_episode = tmdb_client.resolve_actual_season_episode(
                     series_tmdb_id, site_season, site_episode
                 )
             except (KeyError, TypeError, ValueError, AttributeError):
-                logger.debug("[resolve_tmdb_posters] season/episode remap failed for S%sE%s", site_season, site_episode, exc_info=True,)
+                logger.debug(f"[resolve_tmdb_posters] season/episode remap failed for S{site_season}E{site_episode}", exc_info=True)
                 real_season, real_episode = site_season, site_episode
             by_season.setdefault(real_season, []).append((item, real_episode))
 
@@ -147,7 +148,7 @@ def _resolve_episode_artwork(items: list[dict[str, Any]]) -> tuple[dict[Any, str
             try:
                 stills, episode_info, fallback = tmdb_artwork.resolve_season_artwork(series_id, season_number)
             except (KeyError, TypeError, ValueError, AttributeError):
-                logger.debug("[resolve_tmdb_posters] season lookup failed for S%s", season_number, exc_info=True)
+                logger.debug(f"[resolve_tmdb_posters] season lookup failed for S{season_number}", exc_info=True)
                 return {}, {}
             
             found: dict[Any, str] = {}
@@ -207,7 +208,7 @@ def resolve_tmdb_posters(request: HttpRequest) -> JsonResponse:
                 )
                 poster = tmdb_artwork.resolve_series_poster_url(series_tmdb_id)
         except (KeyError, TypeError, ValueError, AttributeError):
-            logger.debug("[resolve_tmdb_posters] lookup failed for item index=%s", index, exc_info=True)
+            logger.debug(f"[resolve_tmdb_posters] lookup failed for item index={index}", exc_info=True)
             poster = None
         return index, poster
 
@@ -224,6 +225,3 @@ def resolve_tmdb_posters(request: HttpRequest) -> JsonResponse:
         posters.update(episode_art)
 
     return JsonResponse({"posters": posters, "episode_info": episode_info})
-
-
-__all__ = ['search', 'resolve_tmdb_posters']

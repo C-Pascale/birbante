@@ -105,6 +105,9 @@ def process_season_selection(
                 if num in available_numbers:
                     list_season_select.append(num)
                 return
+            if context_tracker.exact_episode and num in available_numbers:
+                list_season_select.append(num)
+                return
             if 1 <= num <= len(seasons_list):
                 list_season_select.append(seasons_list[num - 1].number)
             elif num in available_numbers:
@@ -228,7 +231,7 @@ def process_episode_download(
             try:
                 result = download_video_callback(ep_obj, index_season_selected, ep_number)
             except Exception as e:
-                logger.exception("Error downloading episode %s of season %s", i_episode, index_season_selected)
+                logger.exception(f"Error downloading episode {i_episode} of season {index_season_selected}")
                 console.print(f"[red]Error downloading episode {i_episode} of season {index_season_selected}: {e}")
                 result = DownloadResult(None, True, str(e) or e.__class__.__name__)
 
@@ -275,12 +278,14 @@ def process_episode_download(
             # Map selection to indices
             list_episode_select = []
             for val in list_selection:
-                if context_tracker.audio_filter:
+                if context_tracker.audio_filter or context_tracker.exact_episode:
                     exact = next((idx for idx, ep in enumerate(episodes, 1)
                                   if _episode_number(ep, idx) == val), None)
                     if exact is not None:
                         list_episode_select.append(exact)
-                    continue
+                        continue
+                    if context_tracker.audio_filter:
+                        continue
                 # 1. Check if it's a valid index (1-based)
                 if 1 <= val <= len(episodes):
                     list_episode_select.append(val)
@@ -331,7 +336,7 @@ def process_episode_download(
             try:
                 result = download_video_callback(ep_obj, index_season_selected, ep_number)
             except Exception as e:
-                logger.exception("Error downloading episode %s of season %s", i_episode, index_season_selected)
+                logger.exception(f"Error downloading episode {i_episode} of season {index_season_selected}")
                 console.print(f"[red]Error downloading episode {i_episode} of season {index_season_selected}: {e}")
                 result = DownloadResult(None, True, str(e) or e.__class__.__name__)
 
@@ -369,3 +374,5 @@ def process_episode_download(
         
         console.print(f"[yellow]{summary}")
         logger.warning(summary)
+        if context_tracker.outcome is not None:
+            context_tracker.outcome.failures.append(summary)

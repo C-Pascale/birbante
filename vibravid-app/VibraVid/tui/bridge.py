@@ -4,6 +4,7 @@
 import contextlib
 import io
 import logging
+import re
 import sys
 import threading
 import uuid
@@ -11,9 +12,13 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import NamedTuple
 
+from VibraVid.core.ui.pair_codes import BrokerSink, bind_pair_sink
 from VibraVid.services._base import load_search_functions
+from VibraVid.services._base.site_loader import service_meta
 
 logger = logging.getLogger(__name__)
+ANSI_STYLE = re.compile(r"\x1b\[[0-9;]*m")
+SCOPE_USE_FOR = {"anime": {"anime"}, "film": {"film_serie"}, "serie": {"film_serie", "serie", "anime"}, "music": {"song", "podcast"}}
 
 
 class SiteInfo(NamedTuple):
@@ -48,7 +53,7 @@ def list_sites(refresh: bool = False) -> list[SiteInfo]:
         for func in search_functions.values()
     ]
     sites.sort(key=lambda s: (s.indice, s.name))
-    logger.debug("TUI bridge loaded %d sites", len(sites))
+    logger.debug(f"TUI bridge loaded {len(sites)} sites")
     _sites_cache = sites
     return sites
 
@@ -74,8 +79,9 @@ def sites_by_category() -> dict[str, list[SiteInfo]]:
 class _ThreadStdProxy:
     """sys.stdout/sys.stderr replacement with per-thread capture buffers."""
 
-    def __init__(self, stream_name: str) -> None:
+    def __init__(self, stream_name: str, underlying=None) -> None:
         self._stream_name = stream_name
+        self._underlying = underlying  # where the text nobody captures goes; None = the defaults of write()
         self._local = threading.local()
 
     def write(self, data) -> int:
@@ -83,11 +89,13 @@ class _ThreadStdProxy:
         capture = getattr(self._local, "capture", None)
         if capture is not None:
             return capture.write(data)
-        if self._stream_name == "stderr":
+        if self._underlying is not None:
+            self._underlying.write(data)
+        elif self._stream_name == "stderr":
             sys.__stderr__.write(data)
             sys.__stderr__.flush()
         elif data.strip():
-            logger.getChild("stdio").debug("[%s] %s", self._stream_name, data.rstrip())
+            logger.getChild("stdio").debug(f"[{self._stream_name}] {data.rstrip()}")
         return len(data)
 
     def writelines(self, lines) -> None:
@@ -109,13 +117,21 @@ def install_stdio_proxy() -> None:
         sys.stderr = _ThreadStdProxy("stderr")
 
 
+def reinstall_stdio_proxy() -> None:
+    """Put the proxies back once the app runs: Textual replaces sys.stdout/stderr with its own streams, and what the services print (the only reason of a failure) would be lost."""
+    if not isinstance(sys.stdout, _ThreadStdProxy):
+        sys.stdout = _ThreadStdProxy("stdout", sys.stdout)
+    if not isinstance(sys.stderr, _ThreadStdProxy):
+        sys.stderr = _ThreadStdProxy("stderr", sys.stderr)
+
+
 class ServiceExit(RuntimeError):
     """A service called ``sys.exit()`` (failed login, missing config...): in the TUI that must be an error message, never the end of the app."""
 
 
 def _printed_reason(*buffers: io.StringIO) -> str:
     """The last lines a service printed (its own explanation of a failure), or ``""``."""
-    lines = [line.strip() for buf in buffers for line in buf.getvalue().splitlines() if line.strip()]
+    lines = [line.strip() for buf in buffers for line in ANSI_STYLE.sub("", buf.getvalue()).splitlines() if line.strip()]
     return " / ".join(lines[-3:])
 
 
@@ -149,7 +165,7 @@ def capture_stdio() -> Iterator[tuple[io.StringIO, io.StringIO]]:
         for name, buf in (("stdout", out_buf), ("stderr", err_buf)):
             text = buf.getvalue()
             if text.strip():
-                logger.getChild("stdio").debug("[captured %s]\n%s", name, text.rstrip())
+                logger.getChild("stdio").debug(f"[captured {name}]\n{text.rstrip()}")
 
 
 # ── GUI adapter layer (Django-free registry) ──────────────────────────────
@@ -168,13 +184,9 @@ def available_adapters() -> list[str]:
     return api.get_available_sites()
 
 
-# Sites that return nothing (or fail) without an account, so the global search leaves them out until one is set up.
-LOGIN_REQUIRED = ("amazon_music", "crunchyroll", "timvision")
-
-
 def has_login(site: str) -> bool:
-    """Whether *site* needs no account, or has a credential in login.toml or a cached session."""
-    if site not in LOGIN_REQUIRED:
+    """Whether *site* needs no account (no ``"login": "required"`` in its ``_service``), or has a credential in login.toml or a cached session."""
+    if service_meta(site).get("login") != "required":
         return True
 
     from VibraVid.tui.screens.settings import service_is_set_up
@@ -182,14 +194,17 @@ def has_login(site: str) -> bool:
 
     if service_is_set_up(config_manager.login.get_section(site, default={})):
         return True
-    return any(
+    if disk_cache.get_active_login(site):
+        return True
+    if any(
         isinstance(cached, dict) and (cached.get("access_token") or cached.get("refresh_token"))
         for cached in (disk_cache.load(site, "token"), disk_cache.load(site, "token_tv"))
-    )
-
-
-# Home category -> the `_useFor` groups of the sites worth searching for it ("global" = all of them)
-SCOPE_USE_FOR = {"anime": {"anime"}, "film": {"film_serie"}, "serie": {"film_serie", "serie", "anime"}, "music": {"song"}}
+    ):
+        return True
+    if site == "timvision":
+        cached = disk_cache.load(site, "tv_session")
+        return isinstance(cached, dict) and bool(cached.get("passId"))
+    return False
 
 
 def global_search_sites(scope: str = "global") -> tuple[list[str], list[str]]:
@@ -210,7 +225,7 @@ def _get_api(site: str):
 
 def search_titles(site: str, query: str) -> list:
     """Run a catalog search on one site; returns a list of GUI Entries."""
-    with capture_stdio():
+    with capture_stdio(), bind_pair_sink(BrokerSink(label=f"{site}: {query}")):
         return _get_api(site).search(query)
 
 
@@ -241,7 +256,7 @@ def search_global(
                 if items:
                     results[site] = items
             except Exception as e:
-                logger.warning("global search failed on %s: %s", site, e)
+                logger.warning(f"global search failed on {site}: {e}")
                 errors[site] = str(e)
             if on_site_done:
                 try:
@@ -253,31 +268,35 @@ def search_global(
 
 def get_seasons(site: str, item) -> list | None:
     """Return List[Season] for a series/album item, or None when not applicable."""
-    with capture_stdio():
+    with capture_stdio(), bind_pair_sink(BrokerSink(label=f"{site}: {getattr(item, 'name', '')}")):
         return _get_api(site).get_series_metadata(item)
 
 
 def start_download(site: str, item, season: str | None = None, episodes: str | None = None) -> bool:
-    """Start a download via the GUI adapter layer."""
+    """Start a download via the GUI adapter layer, with the same RunPlan options the GUI applies (this thread only)."""
+    from VibraVid.core.run_plan import RunPlan
     from VibraVid.core.ui.manual_tracks import manual_track_broker
     from VibraVid.core.ui.tracker import context_tracker
     from VibraVid.utils import config_manager
 
     manual = not config_manager.config.get_bool("DOWNLOAD", "auto_select")
     download_id = f"{site}_{uuid.uuid4().hex}" if manual else None
-    if manual:
-        context_tracker.manual_tracks = True
-        context_tracker.defer_manual_tracks = False
-        context_tracker.video_quality = None
-        context_tracker.download_id = download_id
-    try:
-        with capture_stdio() as (out_buf, err_buf):
-            started = _get_api(site).start_download(item, season=season, episodes=episodes)
-        if not started:
-            raise RuntimeError(_printed_reason(out_buf, err_buf) or "the download did not start")
-        return True
-    finally:
+    run_plan = RunPlan.from_mapping({"manual_tracks": True} if manual else {}).check()
+    with run_plan.apply():
         if manual:
-            context_tracker.manual_tracks = False
-            context_tracker.download_id = None
-            manual_track_broker.forget(download_id)
+            context_tracker.defer_manual_tracks = False
+            context_tracker.video_quality = None
+            context_tracker.download_id = download_id
+        try:
+            with capture_stdio() as (out_buf, err_buf), bind_pair_sink(BrokerSink(label=str(getattr(item, "name", "") or site))):
+                started = _get_api(site).start_download(item, season=season, episodes=episodes)
+            printed = _printed_reason(out_buf, err_buf)
+            if context_tracker.outcome is not None:
+                context_tracker.outcome.printed = printed
+            if not started:
+                raise RuntimeError(printed or "the download did not start")
+            return True
+        finally:
+            if manual:
+                context_tracker.download_id = None
+                manual_track_broker.forget(download_id)

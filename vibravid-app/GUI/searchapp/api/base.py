@@ -11,6 +11,9 @@ from VibraVid.services._base.site_extra_args import persisted_site_options
 from VibraVid.services._base.site_loader import load_search_functions
 from VibraVid.utils import config_manager
 
+_SCRAPER_CACHE_TTL = 900  # 15 minutes — allows the GUI to see new episodes without a container restart
+_OPTION_METHODS = ("search", "get_series_metadata", "start_download")
+
 
 @dataclass
 class Entries:
@@ -37,7 +40,7 @@ class Entries:
 
     @property
     def is_song(self) -> bool:
-        return str(self.type or "").lower() in ["song", "track", "music"]
+        return str(self.type or "").lower() in ["song", "track", "music", "podcast_episode"]
 
     @property
     def is_series(self) -> bool:
@@ -46,6 +49,18 @@ class Entries:
     @property
     def is_album(self) -> bool:
         return str(self.type or "").lower() == "album"
+
+    @property
+    def is_playlist(self) -> bool:
+        return str(self.type or "").lower() == "playlist"
+
+    @property
+    def is_podcast(self) -> bool:
+        return str(self.type or "").lower() == "podcast"
+
+    @property
+    def is_audio_collection(self) -> bool:
+        return self.is_album or self.is_playlist or self.is_podcast
 
 
 @dataclass
@@ -72,10 +87,6 @@ class Season:
     @property
     def episode_count(self) -> int:
         return len(self.episodes)
-
-
-_SCRAPER_CACHE_TTL = 900  # 15 minutes — allows the GUI to see new episodes without a container restart
-_OPTION_METHODS = ("search", "get_series_metadata", "start_download")
 
 
 def _with_login_args(method):
@@ -171,6 +182,15 @@ class BaseStreamingAPI(ABC):
             List of Entries objects
         """
         pass
+
+    def group_search_results(self, items: list[Entries]) -> list[Entries]:
+        """Search results as the GUI lists them; anime providers merge the titles of one show (see _anime_groups)."""
+        return items
+
+    def library_lookup(self, media_item: Entries) -> tuple[str, Any]:
+        """Name of the library folder of ``media_item`` and the map of its (season, episode) on disk to the
+        numbering of ``get_series_metadata``: the identity unless the provider numbers episodes differently."""
+        return media_item.name, (lambda owned: owned)
 
     @abstractmethod
     def get_series_metadata(self, media_item: Entries) -> list[Season] | None:

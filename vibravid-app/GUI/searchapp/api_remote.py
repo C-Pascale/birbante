@@ -35,7 +35,7 @@ from VibraVid.remote.server import (
     run_for_client,
     site_allowed,
 )
-from VibraVid.services._base.site_extra_args import get_site_extra_args_schema
+from VibraVid.services._base.site_extra_args import get_site_extra_args_schema, run_site_login, run_site_logout
 
 from .views import _media_item_to_display_dict
 
@@ -45,6 +45,12 @@ ANONYMOUS = RemoteUser(username="anonymous")
 
 _store: SessionStore | None = None
 _jobs: JobStore | None = None
+_fallback_apis: dict = {}
+__all__ = [
+    "remote_health", "remote_sites", "remote_site_info", "remote_search", "remote_seasons",
+    "remote_resolve", "remote_license", "remote_keys", "remote_refresh", "remote_close",
+    "remote_login_start", "remote_login", "remote_login_answer",
+]
 
 
 def _job_store() -> JobStore:
@@ -66,8 +72,6 @@ def _forget_scrapers(scope: str) -> None:
 
 isolation.on_forget(_forget_scrapers)
 isolation.install_guards()
-
-_fallback_apis: dict = {}
 
 
 def _fallback_sites() -> list[str]:
@@ -165,7 +169,7 @@ def require_remote_key(view):
 
         user = authenticate(settings, request.headers.get(KEY_HEADER))
         if user is None:
-            log.warning("[remote] rejected %s from %s: missing or invalid key", request.path, _client_ip(request))
+            log.warning(f"[remote] rejected {request.path} from {_client_ip(request)}: missing or invalid key")
             return _error("API key is missing or invalid", 401)
         request.remote_user_obj, request.remote_settings = user, settings
         return view(request, *args, **kwargs)
@@ -202,7 +206,7 @@ def _persisted_site_options(site: str) -> dict:
 
         return dict(_resolve_persisted_site_options(site) or {})
     except Exception:  # noqa: BLE001 - optional; the client's own options still apply
-        log.debug("[remote] no persisted site options for %s", site, exc_info=True)
+        log.debug(f"[remote] no persisted site options for {site}", exc_info=True)
         return {}
 
 
@@ -214,6 +218,21 @@ def _identity_for(site: str, body: dict) -> Identity:
 def _options_for(site: str, body: dict) -> dict:
     """Server-persisted service options first, then what the client asked for (``--url``, ``--drm``, ``--store``...)."""
     return {**_persisted_site_options(site), **(body.get("site_options") or {})}
+
+
+def _login_call(site: str, options: dict, api):
+    """What a login job runs: ``--logout`` then ``--login [TYPE]`` with the service's hooks; else its search (older clients' own --login flags)."""
+    login, logout = options.get("login"), options.get("logout")
+    if not login and not logout:
+        return lambda: api._get_search_fn()(None)
+
+    def call():
+        ok = run_site_logout(site) if logout else True
+        if ok and login:
+            ok = run_site_login(site, login if isinstance(login, str) else None)
+        return ok
+
+    return call
 
 
 def _entry(payload: dict) -> Entries:
@@ -241,7 +260,7 @@ def remote_site_info(request: HttpRequest, site: str) -> JsonResponse:
     try:
         options = get_site_extra_args_schema(site)
     except Exception:  # noqa: BLE001 - a service whose options cannot be listed still works without them
-        log.exception("[remote] could not list the options of %s", site)
+        log.exception(f"[remote] could not list the options of {site}")
         options = []
     return JsonResponse({"options": options, "login_sections": login_section_hints(site), "cache_services": cache_service_hints(site)})
 
@@ -283,7 +302,7 @@ def remote_search(request: HttpRequest) -> JsonResponse:
     except RemoteError as exc:
         return _error(str(exc), exc.status or 500, **_identity_fields(identity, site))
     except Exception as exc:  # noqa: BLE001 - resilience boundary
-        log.exception("[remote] search failed on %s", site)
+        log.exception(f"[remote] search failed on {site}")
         return _error(str(exc), 500, **_identity_fields(identity, site))
     return JsonResponse({"results": results, **_identity_fields(identity, site)})
 
@@ -321,7 +340,7 @@ def remote_seasons(request: HttpRequest) -> JsonResponse:
     except RemoteError as exc:
         return _error(str(exc), exc.status or 500, **_identity_fields(identity, site))
     except Exception as exc:  # noqa: BLE001 - resilience boundary
-        log.exception("[remote] seasons failed on %s", site)
+        log.exception(f"[remote] seasons failed on {site}")
         return _error(str(exc), 500, **_identity_fields(identity, site))
     return JsonResponse({"seasons": out, **_identity_fields(identity, site)})
 
@@ -356,10 +375,10 @@ def remote_resolve(request: HttpRequest) -> JsonResponse:
     except RemoteError as exc:
         return _error(str(exc), exc.status or 500, **_identity_fields(identity, site))
     except Exception as exc:  # noqa: BLE001 - resilience boundary
-        log.exception("[remote] resolve failed on %s", site)
+        log.exception(f"[remote] resolve failed on {site}")
         return _error(str(exc), 500, **_identity_fields(identity, site))
 
-    log.info("[remote] %s resolved %d item(s) on %s (session %s...)", user.username, len(items), site, session.id[:6])
+    log.info(f"[remote] {user.username} resolved {len(items)} item(s) on {site} (session {session.id[:6]}...)")
     return JsonResponse({"session_id": session.id, "items": [i.to_wire() for i in items], **_identity_fields(identity, site)})
 
 
@@ -416,7 +435,7 @@ def remote_keys(request: HttpRequest, session_id: str) -> JsonResponse:
     except Exception as exc:  # noqa: BLE001 - resilience boundary
         log.exception("[remote] server-cdm key fetch failed")
         return _error(str(exc), 500)
-    log.info("[remote] %s fetched %d key(s) with the server CDM", user.username, len(keys))
+    log.info(f"[remote] {user.username} fetched {len(keys)} key(s) with the server CDM")
     return JsonResponse({"keys": keys, **_identity_fields(session.identity)})
 
 
@@ -460,14 +479,15 @@ def remote_login_start(request: HttpRequest) -> JsonResponse:
     try:
         identity = _identity_for(site, body)
         api = _api(site)
-        run = job_runner(site, _options_for(site, body), lambda: api._get_search_fn()(None))
+        options = _options_for(site, body)
+        run = job_runner(site, options, _login_call(site, options, api))
         job = _job_store().create(request.remote_user_obj.username, _client_ip(request), identity, run)
     except RemoteError as exc:
         return _error(str(exc), exc.status or 500)
     except Exception as exc:  # noqa: BLE001 - resilience boundary
-        log.exception("[remote] could not start the login of %s", site)
+        log.exception(f"[remote] could not start the login of {site}")
         return _error(str(exc), 500)
-    log.info("[remote] %s started a login on %s (job %s...)", request.remote_user_obj.username, site, job.id[:6])
+    log.info(f"[remote] {request.remote_user_obj.username} started a login on {site} (job {job.id[:6]}...)")
     return JsonResponse({"job_id": job.id})
 
 
@@ -507,10 +527,3 @@ def remote_login_answer(request: HttpRequest, job_id: str) -> JsonResponse:
     except RemoteError as exc:
         return _error(str(exc), exc.status or 500)
     return JsonResponse({"accepted": True})
-
-
-__all__ = [
-    "remote_health", "remote_sites", "remote_site_info", "remote_search", "remote_seasons",
-    "remote_resolve", "remote_license", "remote_keys", "remote_refresh", "remote_close",
-    "remote_login_start", "remote_login", "remote_login_answer",
-]

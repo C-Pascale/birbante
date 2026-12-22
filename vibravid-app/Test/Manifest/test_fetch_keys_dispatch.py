@@ -18,15 +18,15 @@ LICENSE_URL = "https://license.test/wv"
 LICENSE_HEADERS = {"X-Lic": "1"}
 LICENSE_DATA = {"extra": "data"}
 CERT = "Y2VydA=="
+WV = [{"pssh": "wvpssh", "kid": "aa" * 16, "type": "Widevine"}]
+PR = [{"pssh": "prpssh", "kid": "bb" * 16, "type": "PlayReady"}]
+FP = [{"uri": "skd://x", "kid": "cc" * 16, "type": "FairPlay"}]
+CLASSES = [HLS_Downloader, DASH_Downloader, ISM_Downloader]
+IDS = ["hls", "dash", "ism"]
 
 
 def _request_fn(challenge, headers):  # pragma: no cover - identity only matters
     return b""
-
-
-WV = [{"pssh": "wvpssh", "kid": "aa" * 16, "type": "Widevine"}]
-PR = [{"pssh": "prpssh", "kid": "bb" * 16, "type": "PlayReady"}]
-FP = [{"uri": "skd://x", "kid": "cc" * 16, "type": "FairPlay"}]
 
 
 class FakeManager:
@@ -53,8 +53,10 @@ class FakeManager:
         return self._do("pr", dict(pssh_list=pssh_list, license_url=license_url, headers=headers, key=key,
                                    license_data=license_data, license_request_fn=license_request_fn))
 
-    def get_fp_keys(self, pssh_list, license_url, key=None):
-        return self._do("fp", dict(pssh_list=pssh_list, license_url=license_url, key=key))
+    def get_fp_keys(self, pssh_list, license_url, headers=None, key=None, license_data=None, license_certificate=None, license_request_fn=None):
+        return self._do("fp", dict(pssh_list=pssh_list, license_url=license_url, headers=headers, key=key,
+                                   license_data=license_data, license_certificate=license_certificate,
+                                   license_request_fn=license_request_fn))
 
 
 def _stub(manager, preference=DRMType.WIDEVINE, key=None, request_fn=_request_fn):
@@ -72,10 +74,6 @@ def _stub(manager, preference=DRMType.WIDEVINE, key=None, request_fn=_request_fn
 
 def _fetch(cls, stub, psshs):
     return cls._fetch_keys(stub, psshs)
-
-
-CLASSES = [HLS_Downloader, DASH_Downloader, ISM_Downloader]
-IDS = ["hls", "dash", "ism"]
 
 
 @pytest.mark.parametrize("cls", CLASSES, ids=IDS)
@@ -151,7 +149,15 @@ def test_hls_fairplay_goes_through_get_fp_keys():
     keys = _fetch(HLS_Downloader, _stub(mgr, preference=DRMType.FAIRPLAY, key="k:v"),
                   {DRMType.WIDEVINE: WV, DRMType.PLAYREADY: PR, DRMType.FAIRPLAY: FP})
     assert keys == ["fp:key"]
-    assert mgr.calls == [("fp", dict(pssh_list=FP, license_url=LICENSE_URL, key="k:v"))]
+    assert mgr.calls == [("fp", dict(
+        pssh_list=FP,
+        license_url=LICENSE_URL,
+        headers=LICENSE_HEADERS,
+        key="k:v",
+        license_data=LICENSE_DATA,
+        license_certificate=CERT,
+        license_request_fn=_request_fn,
+    ))]
 
 
 @pytest.mark.parametrize("cls", CLASSES, ids=IDS)

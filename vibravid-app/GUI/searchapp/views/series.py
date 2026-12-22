@@ -19,6 +19,7 @@ from ._shared import _handle_series_download, _is_anime_source
 from .cinema import _duotone
 
 logger = logging.getLogger(__name__)
+__all__ = ['series_detail']
 
 
 @require_http_methods(["GET", "POST"])
@@ -118,11 +119,20 @@ def series_detail(request: HttpRequest) -> HttpResponse:
             "tmdb_id": series_tmdb_id or media_item.tmdb_id,
             "slug": media_item.slug,
             "p1": p1, "p2": p2,
-            "is_album": media_item.is_album,
+            "is_album": media_item.is_audio_collection,
+            "collection_label": (
+                "Playlist" if media_item.is_playlist
+                else ("Podcast" if media_item.is_podcast else ("Album" if media_item.is_album else "Series"))
+            ),
         }
 
 
-        owned = owned_episodes(media_item.name)
+        try:
+            library_name, to_display = api.library_lookup(media_item)
+            owned = to_display(owned_episodes(library_name))
+        except Exception:
+            logger.warning(f"Library lookup failed for {media_item.name}", exc_info=True)
+            owned = owned_episodes(media_item.name)
         seasons_data = []
         for season in seasons:
             episodes_data = []
@@ -166,5 +176,3 @@ def series_detail(request: HttpRequest) -> HttpResponse:
     except Exception as e:
         messages.error(request, f"Error loading details: {e}")
         return redirect("search_home")
-
-__all__ = ['series_detail']

@@ -9,8 +9,8 @@ from collections.abc import Callable
 from rich.console import Console
 
 from VibraVid.core.decryptor import KeysManager
-from VibraVid.core.drm.cdm.remote.analchrome import AnalChromeCdm
 from VibraVid.core.drm.cdm.remote.decryptlabs import DecryptLabsCdm
+from VibraVid.core.drm.cdm.remote.prism import PrismCdm
 from VibraVid.core.drm.cdm.remote.remote_cdm_api import build_remote_cdm, remote_label
 from VibraVid.core.drm.system import accumulate_content_key, cdm_load_line, normalize_kid
 from VibraVid.setup import binary_paths, read_device_wvd
@@ -188,22 +188,20 @@ def _get_widevine_keys(
     session_id = cdm.open()
 
     cert_set = False
-    if isinstance(cdm, AnalChromeCdm) and pssh_list and not license_certificate:
+    if isinstance(cdm, PrismCdm) and pssh_list and not license_certificate:
         try:
-            probe_pssh = pssh_list[0]["pssh"]
-            probe_challenge = cdm.get_license_challenge(session_id, PSSH(probe_pssh))
-            if probe_challenge and len(probe_challenge) <= 16:
-                real_cert = None
-                if license_request_fn is not None:
-                    real_cert = license_request_fn(probe_challenge, pssh_list[0])
-                elif license_url:
-                    probe_resp, _ = _post_widevine_payload(license_url, probe_challenge, headers, license_data)
-                    if probe_resp.status_code == 200:
-                        real_cert = _unwrap_license_payload(probe_resp) or probe_resp.content
-                if real_cert:
-                    cdm.set_service_certificate(session_id, real_cert)
-                    cert_set = True
-                    console.print("[dim]Service certificate negotiated live with the license server (Privacy Mode).")
+            probe_challenge = b"\x08\x04"
+            real_cert = None
+            if license_request_fn is not None:
+                real_cert = license_request_fn(probe_challenge, pssh_list[0])
+            elif license_url:
+                probe_resp, _ = _post_widevine_payload(license_url, probe_challenge, headers, license_data)
+                if probe_resp.status_code == 200:
+                    real_cert = _unwrap_license_payload(probe_resp) or probe_resp.content
+            if real_cert:
+                cdm.set_service_certificate(session_id, real_cert)
+                cert_set = True
+                console.print("[dim]Service certificate negotiated live with the license server (Privacy Mode).")
         except Exception as e:
             logger.debug(f"Live certificate negotiation failed, falling back to a static certificate: {e}")
 
@@ -216,8 +214,8 @@ def _get_widevine_keys(
             except Exception as e:
                 logger.error(f"Failed to set service certificate: {e}")
                 console.print(f"[yellow]Warning: Failed to set service certificate: {e}")
-        elif isinstance(cdm, (DecryptLabsCdm, AnalChromeCdm)):
-            cdm.set_service_certificate(session_id, None)  # default privacy certificate for L1/L2 / AnalChrome
+        elif isinstance(cdm, (DecryptLabsCdm, PrismCdm)):
+            cdm.set_service_certificate(session_id, None)  # default privacy certificate for L1/L2 / Prism
 
     all_content_keys = []
     extracted_kids = set()
@@ -238,8 +236,8 @@ def _get_widevine_keys(
             # Create license challenge
             if isinstance(cdm, DecryptLabsCdm) and kid_info and kid_info != "n/a":
                 cdm.set_required_kids([kid_info], session_id)
-            challenge = cdm.get_license_challenge(session_id, PSSH(pssh), **({"ask_cache": False} if fresh_license and isinstance(cdm, DecryptLabsCdm) else {}))
-            if not challenge and isinstance(cdm, DecryptLabsCdm):
+            challenge = cdm.get_license_challenge(session_id, PSSH(pssh), **({"ask_cache": False} if fresh_license and isinstance(cdm, (DecryptLabsCdm, PrismCdm)) else {}))
+            if not challenge and isinstance(cdm, (DecryptLabsCdm, PrismCdm)):
                 for key_obj in cdm.get_keys(session_id):
                     if key_obj.type == "CONTENT":
                         accumulate_content_key(all_content_keys, extracted_kids, key_obj.kid.hex, key_obj.key.hex())

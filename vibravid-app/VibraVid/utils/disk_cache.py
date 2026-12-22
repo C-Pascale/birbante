@@ -13,9 +13,10 @@ logger = logging.getLogger(__name__)
 
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
+_ACTIVE_LOGIN_KEY = "_active_login"
 
 
-def _lock_for(path: str) -> threading.Lock:
+def path_lock(path: str) -> threading.Lock:
     with _locks_guard:
         lock = _locks.get(path)
         if lock is None:
@@ -50,7 +51,7 @@ def load(service: str, name: str):
 
         return cache_get(service, name)
     path = cache_path(service, name)
-    with _lock_for(path):
+    with path_lock(path):
         try:
             with open(path, encoding="utf-8") as fh:
                 return json.load(fh)
@@ -73,7 +74,7 @@ def save(service: str, name: str, data, ttl: float | None = None) -> None:
         return
 
     path = cache_path(service, name)
-    with _lock_for(path):
+    with path_lock(path):
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as fh:
@@ -129,7 +130,7 @@ def invalidate(service: str, name: str) -> None:
         cache_remove(service, name)
         return
     path = cache_path(service, name)
-    with _lock_for(path):
+    with path_lock(path):
         try:
             os.remove(path)
         except FileNotFoundError:
@@ -161,7 +162,7 @@ def clear_service(service: str) -> int:
         if not entry.endswith(".json"):
             continue
         path = os.path.join(service_dir, entry)
-        with _lock_for(path):
+        with path_lock(path):
             try:
                 os.remove(path)
                 removed += 1
@@ -177,4 +178,35 @@ def is_fresh(data: dict | None, expiry_key: str = "expiry", buffer_seconds: floa
     try:
         return time.time() < (float(data[expiry_key]) - buffer_seconds)
     except (KeyError, TypeError, ValueError):
+        return False
+
+
+def get_active_login(service: str) -> str | None:
+    """Return the active interactive login kind (e.g. 'tv', 'phone') stored in cache for *service*, or None."""
+    data = load(service, _ACTIVE_LOGIN_KEY)
+    if isinstance(data, dict):
+        kind = str(data.get("kind") or "").strip().lower()
+        return kind or None
+    return None
+
+
+def set_active_login(service: str, kind: str | None) -> None:
+    """Record or clear the active interactive login kind in *service*'s cache."""
+    clean = str(kind or "").strip().lower()
+    if clean:
+        save(service, _ACTIVE_LOGIN_KEY, {"kind": clean, "updated_at": time.time()})
+    else:
+        invalidate(service, _ACTIVE_LOGIN_KEY)
+
+
+def has_service_files(service: str) -> bool:
+    """True if *service* has at least one persisted JSON file in its cache."""
+    if _remote(service):
+        from VibraVid.utils.scope import cache_names
+
+        return bool(cache_names(service))
+    service_dir = _service_dir(service)
+    try:
+        return any(entry.endswith(".json") for entry in os.listdir(service_dir))
+    except FileNotFoundError:
         return False

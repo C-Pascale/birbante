@@ -2,28 +2,10 @@
 
 from django import template
 
+from VibraVid.services._base.site_loader import service_meta
+
 register = template.Library()
-_PROVIDER_LABELS = {
-    "animeunity": "AnimeUnity",
-    "animeworld": "AnimeWorld",
-    "annasarchive": "Anna's Archive",
-    "appletv": "Apple TV",
-    "aurora": "Aurora",
-    "chili": "CHILI",
-    "discoveryplus": "Discovery+",
-    "disney": "Disney+",
-    "hbomax": "HBO Max",
-    "la7": "La7",
-    "libgen": "Library Genesis",
-    "mediasetinfinity": "Mediaset Infinity",
-    "mostraguarda": "MostraGuarda",
-    "netflix": "Netflix",
-    "nowtvit": "NOW",
-    "primevideo": "Prime Video",
-    "raiplay": "RaiPlay",
-    "streamingcommunity": "StreamingCommunity",
-    "tubitv": "Tubi TV"
-}
+__all__ = ["provider"]
 
 
 @register.filter
@@ -33,12 +15,9 @@ def provider(alias: str) -> str:
     if not key:
         return ""
 
-    known = _PROVIDER_LABELS.get(key.lower())
+    known = service_meta(key).get("label")
     if known:
         return known
 
     words = key.replace("_", " ").replace("-", " ").split()
     return " ".join(w[:1].upper() + w[1:] if w.islower() else w for w in words)
-
-
-__all__ = ["provider"]

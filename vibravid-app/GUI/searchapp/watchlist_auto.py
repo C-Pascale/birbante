@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import sys
 import threading
 
 from django.db import close_old_connections
@@ -11,6 +10,7 @@ from django.utils import timezone
 
 from .api import get_api, is_site_available
 from .api.base import Entries
+from .arr_auto import _should_start_loop
 from .models import WatchlistItem
 
 logger = logging.getLogger(__name__)
@@ -21,6 +21,10 @@ _loop_started = False
 _loop_lock = threading.Lock()
 _interval_changed = threading.Event()
 WATCHLIST_INTERVALS = (15, 30, 60, 120, 240, 360, 720, 1440)
+_pending_downloads: set[tuple] = set()
+_pending_lock = threading.Lock()
+_scan_lock = threading.Lock()
+_completion_lock = threading.Lock()
 
 
 def _get_interval_seconds() -> int:
@@ -50,16 +54,6 @@ def _get_season_episode_count(seasons, season_number: int) -> int | None:
     return None
 
 
-def _should_start_loop() -> bool:
-    return any(cmd in sys.argv for cmd in ("runserver", "runserver_plus"))
-
-
-_pending_downloads: set[tuple] = set()
-_pending_lock = threading.Lock()
-_scan_lock = threading.Lock()
-_completion_lock = threading.Lock()
-
-
 def _record_result(future, item_id, key, reservation, quality):
     close_old_connections()
     try:
@@ -78,12 +72,23 @@ def _record_result(future, item_id, key, reservation, quality):
             else:
                 WatchlistItem.objects.filter(pk=item_id).update(auto_status="Not completed; waiting for next check")
     except Exception as exc:
-        logger.warning("Watchlist download failed for %s: %s", item_id, exc)
+        logger.warning(f"Watchlist download failed for {item_id}: {exc}")
         WatchlistItem.objects.filter(pk=item_id).update(auto_status="Download failed; will retry on next check")
     finally:
         with _pending_lock:
             _pending_downloads.discard(reservation)
         close_old_connections()
+
+
+def _above_max_quality(quality: str) -> int | None:
+    """The ``[DOWNLOAD] max_quality`` ceiling when ``quality`` is above it (saved before it was lowered), else None."""
+    from VibraVid.core.utils.quality import max_selectable_quality, normalize_quality
+
+    try:
+        normalize_quality(quality)
+    except ValueError:
+        return max_selectable_quality()
+    return None
 
 
 def _process_item(item: WatchlistItem, force: bool = False) -> None:
@@ -103,6 +108,12 @@ def _process_item(item: WatchlistItem, force: bool = False) -> None:
         audio_language = payload.get("_audio_language")
         media = Entries(**{k: v for k, v in payload.items() if k in Entries.__dataclass_fields__})
         quality = item.preferred_quality
+        ceiling = _above_max_quality(quality) if quality else None
+        if ceiling is not None:
+            # Saved before [DOWNLOAD] max_quality was lowered: say so instead of retrying a download that can't start
+            WatchlistItem.objects.filter(pk=item.pk).update(
+                auto_status=f"{quality} is above max_quality ({ceiling}p): raise it in config.toml or pick a lower quality")
+            return
         seasons = []
         if media.is_movie or item.is_movie:
             videos = [(None, None)]
@@ -110,7 +121,9 @@ def _process_item(item: WatchlistItem, force: bool = False) -> None:
             from .library_index import completed_episodes
 
             # Mark local final files before any per-episode provider requests.
-            local = completed_episodes(media.name, quality)
+            # Anime files are numbered like TMDB (S02 for "Show 2", E12 for a "Part 2"): read them in the provider's numbering
+            library_name, to_display = api.library_lookup(media)
+            local = to_display(completed_episodes(library_name, quality))
             local_keys = {f"{s}:{e}:{quality or 'config'}": quality or "config"
                           for s, e in local if item.auto_all_seasons or s == item.auto_season}
             with _completion_lock:
@@ -202,20 +215,20 @@ def _process_item(item: WatchlistItem, force: bool = False) -> None:
                     season=str(season) if season is not None else None,
                     episodes=str(episode) if episode is not None else None,
                     media_type="Film" if item.is_movie else "Serie", quality=quality or None,
-                    _metadata=seasons,
+                    _metadata=seasons, tell_skipped=False,
                 )
                 WatchlistItem.objects.filter(pk=item.pk).update(auto_status="Queued / downloading")
                 future.add_done_callback(lambda result, pk=item.pk, k=key, r=reservation, q=quality: _record_result(result, pk, k, r, q))
                 handed_off = True
             except Exception as exc:
-                logger.warning("Quality check failed for %s S%s E%s: %s", item.name, season, episode, exc)
+                logger.warning(f"Quality check failed for {item.name} S{season} E{episode}: {exc}")
                 WatchlistItem.objects.filter(pk=item.pk).update(auto_status="Provider unavailable; will retry")
             finally:
                 if not handed_off:
                     with _pending_lock:
                         _pending_downloads.discard(reservation)
     except Exception:
-        logger.exception("Error processing watchlist item %s", item.pk)
+        logger.exception(f"Error processing watchlist item {item.pk}")
         WatchlistItem.objects.filter(pk=item.pk).update(auto_status="Check failed; will retry")
 
 
